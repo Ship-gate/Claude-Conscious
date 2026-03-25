@@ -42,7 +42,7 @@
     "skill-acquisition",
     "coding-agent"
   ],
-  "author": "Gee Mevlani",
+  "author": "Gentian Mevlani",
   "license": "MIT",
   "dependencies": {
     "commander": "^12.0.0",

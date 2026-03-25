@@ -80,7 +80,7 @@ A four-stage pipeline runs offline against Claude Code session transcripts, with
 npm i -g claude-conscious
 
 # or from source
-git clone https://github.com/geemevlani/claude-conscious.git
+git clone https://github.com/gentianmevlani/Claude-Conscious.git
 cd claude-conscious
 npm install && npm run build
 ```
