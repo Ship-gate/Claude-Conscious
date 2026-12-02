@@ -1,7 +1,15 @@
 {
   "name": "claude-conscious",
-  "version": "0.1.0",
-  "description": "Procedural memory, metacognition, and consciousness for Claude Code",
+  "version": "0.5.0",
+  "description": "Local Claude Code memory that learns from repeated detours and recalls relevant strategies",
+  "homepage": "https://github.com/Ship-gate/Claude-Conscious#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ship-gate/Claude-Conscious.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Ship-gate/Claude-Conscious/issues"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
@@ -11,15 +19,15 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "config.example.yaml"
   ],
   "scripts": {
     "build": "tsc",
-    "prepublishOnly": "npm run build",
+    "prepack": "npm run build",
     "dev": "tsx src/cli.ts",
-    "test": "vitest",
-    "lint": "eslint src/",
+    "test": "vitest run",
     "analyze": "tsx src/cli.ts analyze",
     "extract": "tsx src/cli.ts extract",
     "report": "tsx src/cli.ts report",
@@ -27,7 +35,12 @@
     "hook": "tsx src/cli.ts hook",
     "extract-deep": "tsx src/cli.ts extract --deep",
     "doctor": "tsx src/cli.ts doctor",
-    "projects": "tsx src/cli.ts projects"
+    "projects": "tsx src/cli.ts projects",
+    "prebuild": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "typecheck": "tsc --noEmit",
+    "verify:npm": "node scripts/verify-package.mjs",
+    "verify:release": "npm run typecheck && npm test && npm audit --package-lock-only --audit-level high && npm run verify:npm --",
+    "test:watch": "vitest"
   },
   "keywords": [
     "claude-conscious",
@@ -37,6 +50,7 @@
     "agent",
     "memory",
     "procedural-memory",
+    "agent-skills",
     "metacognition",
     "consciousness",
     "skill-acquisition",
@@ -46,13 +60,15 @@
   "license": "MIT",
   "dependencies": {
     "commander": "^12.0.0",
+    "proper-lockfile": "4.1.2",
     "yaml": "^2.6.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "tsx": "^4.0.0",
+    "@types/proper-lockfile": "4.1.4",
+    "tsx": "4.23.15",
     "typescript": "^5.6.0",
-    "vitest": "^2.0.0"
+    "vitest": "4.1.12"
   },
   "engines": {
     "node": ">=20"

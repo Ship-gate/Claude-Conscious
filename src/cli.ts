@@ -1,25 +1,9 @@
 #!/usr/bin/env node
-/**
- * Procedural Memory CLI
- * =====================
- * engram analyze      — Parse transcripts into decision graphs
- * engram projects     — List graph.project paths (for extract -P / inject -P)
- * engram extract      — Extract strategies from decision graphs
- * engram inject       — Generate CLAUDE_STRATEGIES.md
- * engram report       — Performance comparison report
- * engram status       — Strategy index health check
- * engram doctor       — Environment diagnostics (paths, build, hook, API key)
- * engram metacognize  — Build cognitive fingerprint, reflections, temporal profile
- * engram hook         — Install Claude Code Stop hook (hook-run + inject)
- * engram hook-run     — Internal: Stop hook entry (JSON on stdin)
- */
-
 import { Command } from 'commander';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { homedir } from 'os';
 
-import { discoverProjects, discoverSessions, parseSession } from './parser/parse';
 import { buildStrategyIndex, mergeDeepExtractionIntoIndex } from './extractor/extract';
 import { runDeepExtraction } from './extractor/deep-extract';
 import {
@@ -32,16 +16,20 @@ import {
 import { generateMetacognitiveMarkdown } from './injector/metacognitive-inject';
 import type { DecisionGraph, StrategyIndex } from './types/decision-graph';
 import { loadProcmemConfig } from './lib/config';
-import { decodeClaudeProjectSlug } from './lib/claude-project';
+import { normalizeProjectPath } from './lib/claude-project';
+import { withWriteLock } from './lib/files';
+import { scanHistory } from './lib/history';
+import { configureHooks } from './hooks/settings';
 import {
   filterGraphsByProject,
   legacyIndexPath,
+  projectStateDir,
   loadGraphs,
   loadStrategyIndex,
   projectIndexPath,
   saveGraphs,
   saveStrategyIndex,
-  upsertGraph,
+  mergeGraphs,
 } from './lib/data-store';
 import {
   loadMetacognitiveStore,
@@ -51,7 +39,15 @@ import {
 import { partitionCohorts } from './lib/report-cohorts';
 import { projectSessionCounts } from './lib/project-list';
 import { readStdinSync, runStopHook } from './stop-hook';
-import { runStartHook as runStartHookFn, computeHitEffectiveness } from './hooks/start-hook';
+import { runPromptHook } from './hooks/prompt-hook';
+import { enrolledDataDir, projectEnrollment, readRecalls, setEnrollment } from './lib/project-memory';
+import { registerMemoryCommands } from './commands/memory';
+import { sessionLimit, terminalText } from './commands/output';
+import { observationCount } from './lib/recall';
+import { registerDemo } from './commands/demo';
+import { registerBacktest } from './commands/backtest';
+import { registerPlaybook } from './commands/playbook';
+import { registerDoctor } from './commands/doctor';
 import { generateAuditReport, renderAuditReport } from './audit/claude-code-audit';
 import { buildCognitiveFingerprint } from './fingerprint/fingerprint';
 import { generateReflection, generateBatchReflections } from './metacognition/reflection';
@@ -88,12 +84,24 @@ function readPackageVersion(): string {
   }
 }
 
-function resolveHookCommand(): string {
-  const distCli = join(packageRoot(), 'dist', 'cli.js');
-  if (existsSync(distCli)) {
-    return `node "${distCli}" hook-run`;
+function builtCliPath(): string {
+  return join(packageRoot(), 'dist', 'cli.js');
+}
+
+function requireBuiltCli(): void {
+  if (!existsSync(builtCliPath())) {
+    program.error('Built CLI missing. Run `npm run build` before installing hooks.');
   }
-  return 'engram hook-run';
+  const temporaryInstall = /[/\\]_npx[/\\][a-f0-9]+[/\\]node_modules[/\\]claude-conscious[/\\]/i.test(builtCliPath());
+  if (temporaryInstall) {
+    program.error('Install with `npm install -g claude-conscious` before enabling hooks. Use `init --no-hook` for manual learning with npx.');
+  }
+}
+
+function requireDirectory(path: string, label: string): void {
+  if (!existsSync(path) || !statSync(path).isDirectory()) {
+    program.error(`${label} is not an existing directory: ${path}`);
+  }
 }
 
 function strategyProjectKey(opts: { strategyProject?: string; projectRoot?: string }): string | undefined {
@@ -119,258 +127,190 @@ const program = new Command();
 
 program
   .name('engram')
-  .description('Claude Conscious — procedural memory, metacognition, and consciousness for Claude Code')
-  .version(readPackageVersion());
+  .description('Local Claude Code memory that learns from past detours')
+  .version(readPackageVersion())
+  .addHelpText('after', '\nTry it offline:       engram demo\nCheck your history:   engram backtest --scan\nPreview repo setup:   engram init --dry-run');
+
+registerDemo(program);
+registerMemoryCommands(program);
+registerBacktest(program);
+registerPlaybook(program);
 
 // ─── init (one-command setup) ─────────────────────────────────────────────────
 
 program
   .command('init')
-  .description('One-command setup: analyze all transcripts, extract strategies, install hook, and optionally run awaken')
-  .option('-r, --project-root <path>', 'Project root to inject CLAUDE_STRATEGIES.md into', '.')
-  .option('--no-hook', 'Skip hook installation')
-  .option('--awaken', 'Also run the full consciousness stack')
+  .description('Analyze project history, build strategies, and install Claude Code hooks')
+  .option('-r, --project-root <path>', 'Project directory to initialize', '.')
+  .option('-l, --limit <n>', 'Max sessions to scan per Claude project directory', sessionLimit, 50)
+  .option('--all-projects', 'Build a shared index from all project histories')
+  .option('--no-hook', 'Build memory without enabling Claude Code hooks')
+  .option('--write', 'Export CLAUDE_STRATEGIES.md and the strategy index into the repository')
+  .option('--awaken', 'Export the full briefing when at least five sessions are available')
+  .option('--dry-run', 'Preview setup without writing files or installing hooks')
   .action(async (opts) => {
-    const cfg = loadProcmemConfig();
-
-    console.log('');
-    console.log('  ◆ Procedural Memory — Initialization');
-    console.log('  ═════════════════════════════════════');
-    console.log('');
-
-    // Step 1: Analyze
-    console.log('  Step 1/4: Analyzing Claude Code transcripts...');
-    const claudeDir = cfg.claudeDir;
-    if (!existsSync(join(claudeDir, 'projects'))) {
-      console.error('  ✗ No Claude Code projects found. Make sure Claude Code is installed and has session history.');
-      process.exit(1);
+    const projectRoot = normalizeProjectPath(opts.projectRoot);
+    requireDirectory(projectRoot, 'Project root');
+    const cfg = loadProcmemConfig(projectRoot);
+    const registryDir = loadProcmemConfig(null).dataDir;
+    const hookConfig = { claudeDir: cfg.claudeDir, registryDir, cliPath: builtCliPath() };
+    const hooks = opts.hook && !opts.allProjects;
+    if (hooks) {
+      if (!opts.dryRun) requireBuiltCli();
+      configureHooks({ ...hookConfig, inspect: true });
+      enrolledDataDir(registryDir, projectRoot);
+    } else if (!opts.allProjects) {
+      cfg.dataDir = projectEnrollment(registryDir, projectRoot)?.dataDir ?? cfg.dataDir;
     }
 
-    const { discoverProjects: dp, discoverSessions: ds, parseSession: ps } = await import('./parser/parse');
-    const projects = dp(claudeDir);
-    let graphs = loadGraphs(cfg.dataDir);
+    const project = opts.allProjects ? undefined : projectRoot;
+    const projectsDir = join(cfg.claudeDir, 'projects');
+    const scan = existsSync(projectsDir)
+      ? scanHistory({ claudeDir: cfg.claudeDir, limit: opts.limit, repo: project })
+      : { graphs: [], scanned: 0, skipped: 0 };
+    const initialize = () => {
+      const graphs = mergeGraphs(loadGraphs(cfg.dataDir), scan.graphs);
+      const scoped = project ? filterGraphsByProject(graphs, project) : graphs;
 
-    let sessionCount = 0;
-    for (const project of projects) {
-      const sessions = ds(project.path);
-      const slice = sessions.slice(0, 50);
-      for (const s of slice) {
-        try {
-          graphs = upsertGraph(graphs, ps(s, project.name));
-          sessionCount++;
-        } catch { continue; }
-      }
-    }
-
-    if (!existsSync(cfg.dataDir)) mkdirSync(cfg.dataDir, { recursive: true });
-    saveGraphs(cfg.dataDir, graphs);
-    console.log(`  ✓ Parsed ${sessionCount} sessions across ${projects.length} projects`);
-
-    // Step 2: Extract
-    console.log('  Step 2/4: Extracting strategies...');
-    const { buildStrategyIndex: bsi } = await import('./extractor/extract');
-    const existingIdx = loadStrategyIndex(cfg.dataDir, undefined);
-    const index = bsi(graphs, 'default', existingIdx || undefined);
-    index.strategies = index.strategies.filter(s => s.confidence >= 0.3);
-    saveStrategyIndex(cfg.dataDir, index, undefined);
-    console.log(`  ✓ ${index.strategies.length} strategies, ${index.antiPatterns.length} anti-patterns`);
-
-    // Step 3: Inject
-    const projectRoot = resolve(opts.projectRoot);
-    if (index.strategies.length > 0 && existsSync(projectRoot) && statSync(projectRoot).isDirectory()) {
-      console.log('  Step 3/4: Injecting CLAUDE_STRATEGIES.md...');
-
-      // Build consciousness if --awaken
-      if (opts.awaken && graphs.length >= 5) {
-        const fp = buildCognitiveFingerprint(graphs);
-        const refs = generateBatchReflections(graphs);
-        const tp = buildTemporalProfile(graphs);
-        const intent = graphs.length > 0 ? classifySessionIntent(graphs[graphs.length - 1]) : {
-          taskType: 'unknown' as const, secondaryTypes: [], complexity: 'moderate' as const,
-          confidence: 0.1, signals: [], domains: [], estimatedFileScope: 'cross-module' as const,
-        };
-
-        let conStore = loadConsciousnessStore(cfg.dataDir) || emptyConsciousnessStore();
-        conStore.identity = buildNarrativeIdentity(graphs, fp, refs, tp, conStore.identity);
-        conStore.epistemicMap = buildEpistemicMap(graphs, conStore.epistemicMap);
-        conStore.userModel = buildUserModel(graphs, conStore.userModel);
-        conStore.somaticMarkers = generateSomaticMarkers(graphs, conStore.somaticMarkers);
-        conStore.phenomenology = buildPhenomenologicalState(graphs, conStore.phenomenology);
-        saveConsciousnessStore(cfg.dataDir, conStore);
-
-        const preMortem = runPreMortem(intent, fp, graphs, conStore.epistemicMap);
-        const firedMarkers = fireSomaticMarkers(conStore.somaticMarkers, intent, []);
-        const predictions = predictStrategies(index, {
-          intent, fingerprint: fp, activeFiles: [], recentErrors: [],
-          timeOfDay: getTimeOfDay(), sessionNumberToday: 1,
-        });
-        const selected = selectStrategiesForInjection(index, predictions, { includeHighRisk: true });
-
-        const markdown = generateMetacognitiveMarkdown({
-          index, fingerprint: fp, recentReflections: refs, temporalProfile: tp,
-          predictions, selectedStrategies: selected,
-          preMortem, firedSomaticMarkers: firedMarkers,
-          epistemicMap: conStore.epistemicMap, userModel: conStore.userModel,
-          identity: conStore.identity, phenomenology: conStore.phenomenology,
-        });
-        writeFileSync(join(projectRoot, 'CLAUDE_STRATEGIES.md'), markdown, 'utf-8');
+      console.log(`Engram setup for ${project ?? 'all projects'}`);
+      console.log(`  History: ${scan.graphs.length} matched, ${scan.skipped} unreadable or empty, ${scoped.length} stored after merge`);
+      if (!scoped.length) {
+        console.log(`  No sessions yet. Run Claude Code in ${projectRoot} to collect history.`);
       } else {
-        const { generateStrategiesMarkdown: gsm } = await import('./injector/inject');
-        writeFileSync(join(projectRoot, 'CLAUDE_STRATEGIES.md'), gsm(index), 'utf-8');
+        const existing = loadStrategyIndex(cfg.dataDir, project);
+        const index = buildStrategyIndex(scoped, project ?? 'default', existing ?? undefined);
+        console.log(`  Learned: ${index.strategies.length} strategies from ${scoped.length} sessions`);
+        if (!index.strategies.length) {
+          console.log('  Recurring strategies appear when two or more sessions show the same pattern.');
+        }
+        if (opts.dryRun && !opts.write && !opts.awaken) {
+          for (const strategy of index.strategies.slice(0, 3)) {
+            console.log(`  • ${terminalText(strategy.content.split('\n', 1)[0])} (${observationCount(strategy)} referenced sessions)`);
+          }
+        }
+        if (!opts.dryRun) {
+          if (scan.graphs.length) saveGraphs(cfg.dataDir, graphs);
+          saveStrategyIndex(cfg.dataDir, index, project);
+        }
+
+        if (index.strategies.length > 0 && (opts.write || opts.awaken)) {
+          let markdown: string;
+          if (opts.awaken && scoped.length >= 5) {
+            const stateDir = projectStateDir(cfg.dataDir, project);
+            const graphs = scoped;
+            const fp = buildCognitiveFingerprint(graphs);
+            const refs = generateBatchReflections(graphs);
+            const tp = buildTemporalProfile(graphs);
+            const intent = classifySessionIntent(graphs[graphs.length - 1]);
+
+            let conStore = loadConsciousnessStore(stateDir) || emptyConsciousnessStore();
+            conStore.identity = buildNarrativeIdentity(graphs, fp, refs, tp, conStore.identity);
+            conStore.epistemicMap = buildEpistemicMap(graphs, conStore.epistemicMap);
+            conStore.userModel = buildUserModel(graphs, conStore.userModel);
+            conStore.somaticMarkers = generateSomaticMarkers(graphs, conStore.somaticMarkers);
+            conStore.phenomenology = buildPhenomenologicalState(graphs, conStore.phenomenology);
+            if (!opts.dryRun) saveConsciousnessStore(stateDir, conStore);
+
+            const preMortem = runPreMortem(intent, fp, graphs, conStore.epistemicMap);
+            const firedMarkers = fireSomaticMarkers(conStore.somaticMarkers, intent, []);
+            const predictions = predictStrategies(index, {
+              intent, fingerprint: fp, activeFiles: [], recentErrors: [],
+              timeOfDay: getTimeOfDay(), sessionNumberToday: 1,
+            });
+            const selected = selectStrategiesForInjection(index, predictions, { includeHighRisk: true });
+
+            markdown = generateMetacognitiveMarkdown({
+              index, fingerprint: fp, recentReflections: refs, temporalProfile: tp,
+              predictions, selectedStrategies: selected,
+              preMortem, firedSomaticMarkers: firedMarkers,
+              epistemicMap: conStore.epistemicMap, userModel: conStore.userModel,
+              identity: conStore.identity, phenomenology: conStore.phenomenology,
+            });
+          } else {
+            markdown = generateStrategiesMarkdown(index);
+          }
+          if (opts.dryRun) {
+            console.log(markdown);
+          } else {
+            const dest = join(projectRoot, 'CLAUDE_STRATEGIES.md');
+            writeFileSync(dest, markdown, 'utf-8');
+            writeStrategyIndex(projectRoot, index);
+            console.log(`  Wrote ${dest}`);
+          }
+        } else if (opts.awaken && scoped.length < 5) {
+          console.log('  Full briefing needs at least five sessions.');
+        }
       }
-      console.log(`  ✓ CLAUDE_STRATEGIES.md written to ${projectRoot}`);
+    };
+    if (opts.dryRun) initialize();
+    else await withWriteLock(cfg.dataDir, initialize);
+
+    if (opts.dryRun) {
+      console.log(hooks ? '  Preview only. Run `engram init` to enable recall for this repo.' : '  Preview only.');
     } else {
-      console.log('  Step 3/4: Skipped injection (no strategies yet or invalid project root)');
-    }
-
-    // Step 4: Hook
-    if (opts.hook !== false) {
-      console.log('  Step 4/4: Installing Stop hook...');
-      // Import the hook installer logic
-      const settingsPath = join(claudeDir, 'settings.json');
-      let settings: Record<string, unknown> = {};
-      if (existsSync(settingsPath)) {
-        try { settings = JSON.parse(readFileSync(settingsPath, 'utf-8')); } catch { settings = {}; }
-      }
-      const hooks = (settings.hooks || {}) as Record<string, unknown[]>;
-      const hookCmd = resolveHookCommand();
-      const existing = (hooks.Stop || []) as Array<Record<string, unknown>>;
-      const alreadyInstalled = existing.some((h) => {
-        const entries = (h.hooks || []) as Array<Record<string, unknown>>;
-        return entries.some(e => String(e.command || '').includes('hook-run') || String(e.command || '').includes('engram'));
-      });
-
-      if (alreadyInstalled) {
-        console.log('  ✓ Stop hook already installed');
-      } else {
-        if (!hooks.Stop) hooks.Stop = [];
-        (hooks.Stop as unknown[]).push({
-          matcher: '',
-          hooks: [{ type: 'command', command: hookCmd, async: true }],
+      if (hooks) {
+        await withWriteLock(registryDir, () => {
+          configureHooks(hookConfig);
+          setEnrollment(registryDir, projectRoot, cfg.dataDir);
         });
-        settings.hooks = hooks;
-        if (!existsSync(dirname(settingsPath))) mkdirSync(dirname(settingsPath), { recursive: true });
-        writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
-        console.log(`  ✓ Stop hook installed (async)`);
+        console.log('  Automatic recall and learning enabled for this repo.');
       }
-    } else {
-      console.log('  Step 4/4: Hook installation skipped (--no-hook)');
+      console.log(project ? '  Next: engram memory or engram recall "<your next task>"' : '  Next: engram inject --dry-run');
     }
-
-    console.log('');
-    console.log('  ═════════════════════════════════════');
-    console.log(`  ✓ Procedural memory initialized.`);
-    console.log(`    ${graphs.length} sessions → ${index.strategies.length} strategies`);
-    console.log(`    Hook will auto-refresh after each Claude Code session.`);
-    if (opts.awaken) {
-      console.log(`    Consciousness stack: active`);
-    }
-    console.log('');
   });
 
-// ─── hook-run (must work when stdin is empty — no-op) ────────────────────────
+// ─── Claude Code hook entry points ───────────────────────────────────────────
 
 program
-  .command('hook-run')
-  .description('Claude Code Stop hook: read hook JSON from stdin, upsert graphs, extract, inject into cwd')
-  .action(() => {
-    const input = readStdinSync();
-    if (!input.trim()) process.exit(0);
-    process.exit(runStopHook(input));
+  .command('hook-run', { hidden: true })
+  .option('--registry-dir <path>', 'Engram hook registry directory')
+  .option('--data-dir <path>', 'Legacy hook registry directory')
+  .action(async opts => {
+    const registry = opts.registryDir ?? opts.dataDir ?? loadProcmemConfig(null).dataDir;
+    await runStopHook(readStdinSync(), registry);
   });
-
-// ─── hook-start (Start hook for strategy hit tracking) ───────────────────────
 
 program
-  .command('hook-start')
-  .description('Claude Code Start hook: snapshot which strategies are loaded for hit tracking')
-  .action(() => {
-    const input = readStdinSync();
-    if (!input.trim()) process.exit(0);
-    process.exit(runStartHookFn(input));
+  .command('hook-prompt', { hidden: true })
+  .option('--registry-dir <path>', 'Engram hook registry directory')
+  .action(async opts => {
+    const context = await runPromptHook(readStdinSync(), opts.registryDir ?? loadProcmemConfig(null).dataDir);
+    if (context) {
+      console.log(JSON.stringify({
+        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: context },
+      }));
+    }
   });
+
+// Legacy settings can call this until `engram init` migrates them.
+program.command('hook-start', { hidden: true }).option('--data-dir <path>').action(() => {});
 
 // ─── analyze ─────────────────────────────────────────────────────────────────
 
 program
   .command('analyze')
   .description('Parse Claude Code transcripts into decision graphs')
-  .option('-p, --project <path>', 'Specific Claude project directory (~/.claude/projects/...) to analyze')
-  .option('-l, --limit <n>', 'Max sessions to analyze per project', '50')
+  .option('-p, --project <path>', 'Specific Claude transcript directory (~/.claude/projects/...)')
+  .option('-P, --repo <path>', 'Only import sessions from this working directory')
+  .option('-l, --limit <n>', 'Max sessions to scan per Claude project directory', sessionLimit, 50)
   .option('--claude-dir <path>', 'Claude Code directory (overrides config)')
-  .action((opts) => {
+  .action(async (opts) => {
     const cfg = loadProcmemConfig();
-    const claudeDir = opts.claudeDir || cfg.claudeDir;
-    const dataDir = cfg.dataDir;
-    const limit = parseInt(opts.limit, 10);
-
-    console.log('');
-    console.log('  ◆ Procedural Memory — Transcript Analysis');
-    console.log('  ──────────────────────────────────────────');
-    console.log('');
-
-    if (opts.project) {
-      const projectPath = resolve(opts.project);
-      if (!existsSync(projectPath)) {
-        console.error(`  ✗ Project directory not found: ${projectPath}`);
-        process.exit(1);
-      }
-
-      const projectName = decodeClaudeProjectSlug(basename(projectPath));
-      const sessions = discoverSessions(projectPath);
-      console.log(`  Found ${sessions.length} sessions in ${projectPath}`);
-
-      let graphs = loadGraphs(dataDir);
-      const slice = sessions.slice(0, limit);
-      for (let i = 0; i < slice.length; i++) {
-        process.stdout.write(`  Parsing session ${i + 1}/${slice.length}...\r`);
-        try {
-          graphs = upsertGraph(graphs, parseSession(slice[i], projectName));
-        } catch {
-          continue;
-        }
-      }
-
-      if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true });
-      saveGraphs(dataDir, graphs);
-      console.log(`\n  ✓ Merged ${slice.length} session(s) → ${join(dataDir, 'decision-graphs.json')}`);
-      printGraphStats(filterGraphsByProject(graphs, projectName));
-      return;
+    const claudeDir = resolve(opts.claudeDir ?? cfg.claudeDir);
+    const repo = opts.repo ? resolve(opts.repo) : undefined;
+    const transcriptDir = opts.project ? resolve(opts.project) : undefined;
+    requireDirectory(transcriptDir ?? join(claudeDir, 'projects'), 'Claude transcript directory');
+    const scan = scanHistory({ claudeDir, limit: opts.limit, repo, transcriptDir });
+    if (!scan.graphs.length) {
+      program.error(`No usable sessions matched${repo ? ` ${repo}` : ''} (${scan.scanned} scanned, ${scan.skipped} skipped).`);
     }
-
-    if (!existsSync(join(claudeDir, 'projects'))) {
-      console.error(`  ✗ No Claude Code projects found at ${join(claudeDir, 'projects')}`);
-      console.error('    Make sure Claude Code is installed and you have session history.');
-      process.exit(1);
-    }
-
-    const projects = discoverProjects(claudeDir);
-    console.log(`  Found ${projects.length} projects`);
-    console.log('');
-
-    let graphs = loadGraphs(dataDir);
-
-    for (const project of projects) {
-      const sessions = discoverSessions(project.path);
-      if (sessions.length === 0) continue;
-
-      const sessionCount = Math.min(sessions.length, limit);
-      console.log(`  ${project.name} — ${sessions.length} sessions (analyzing ${sessionCount})`);
-
-      for (let i = 0; i < sessionCount; i++) {
-        try {
-          graphs = upsertGraph(graphs, parseSession(sessions[i], project.name));
-        } catch {
-          continue;
-        }
-      }
-    }
-
-    if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true });
-    saveGraphs(dataDir, graphs);
-    console.log('');
-    console.log(`  ✓ Merged ${graphs.length} total session graph(s) across ${projects.length} project(s)`);
-    printGraphStats(graphs);
+    const graphs = await withWriteLock(cfg.dataDir, () => {
+      const merged = mergeGraphs(loadGraphs(cfg.dataDir), scan.graphs);
+      saveGraphs(cfg.dataDir, merged);
+      return merged;
+    });
+    console.log(`Merged ${scan.graphs.length} of ${scan.scanned} scanned sessions (${scan.skipped} unreadable or empty).`);
+    printGraphStats(repo ? filterGraphsByProject(graphs, repo) : transcriptDir ? scan.graphs : graphs);
   });
 
 // ─── projects ────────────────────────────────────────────────────────────────
@@ -426,38 +366,34 @@ program
   .option('--deep', 'After heuristics, call Claude API for deeper patterns (needs ANTHROPIC_API_KEY)')
   .option('--deep-model <id>', 'Anthropic model id for --deep (overrides config deepModel)')
   .action(async (opts) => {
-    const cfg = loadProcmemConfig();
-    const dataDir = cfg.dataDir;
+    const stratProject = opts.strategyProject ? normalizeProjectPath(opts.strategyProject) : undefined;
+    const cfg = loadProcmemConfig(stratProject);
+    const enrollment = stratProject ? projectEnrollment(loadProcmemConfig(null).dataDir, stratProject) : undefined;
+    const dataDir = enrollment?.dataDir ?? cfg.dataDir;
+    const minConfidence = Number(opts.minConfidence);
+    if (!opts.minConfidence.trim() || !Number.isFinite(minConfidence) || minConfidence < 0 || minConfidence > 1) {
+      program.error('--min-confidence must be a number between 0 and 1.');
+    }
 
     console.log('');
     console.log('  ◆ Procedural Memory — Strategy Extraction');
     console.log('  ──────────────────────────────────────────');
     console.log('');
 
-    let graphs = loadGraphs(dataDir);
+    const readScope = () => {
+      const graphs = loadGraphs(dataDir);
+      return stratProject ? filterGraphsByProject(graphs, stratProject) : graphs;
+    };
+    const graphs = readScope();
     if (graphs.length === 0) {
-      console.error('  ✗ No decision graphs found. Run `engram analyze` first.');
-      process.exit(1);
-    }
-
-    const stratProject = opts.strategyProject ? resolve(opts.strategyProject) : undefined;
-    if (stratProject) {
-      graphs = filterGraphsByProject(graphs, stratProject);
-      if (graphs.length === 0) {
-        console.error(`  ✗ No graphs match --strategy-project ${stratProject}`);
-        console.error('    Run `engram projects` and pass a real graph.project path (not a doc placeholder).');
-        process.exit(1);
-      }
+      program.error(stratProject ? `No sessions for ${stratProject}. Run \`engram analyze --repo\` with this path.`
+        : 'No decision graphs found. Run `engram analyze` first.');
     }
 
     console.log(`  Analyzing ${graphs.length} decision graph(s)...`);
 
-    const existingIndex = stratProject
-      ? loadStrategyIndex(dataDir, stratProject)
-      : loadStrategyIndex(dataDir, undefined);
-
     const projectLabel = stratProject || opts.projectName;
-    let index = buildStrategyIndex(graphs, projectLabel, existingIndex || undefined);
+    let deep: Awaited<ReturnType<typeof runDeepExtraction>> | undefined;
 
     if (opts.deep) {
       const deepModel =
@@ -466,8 +402,7 @@ program
         'claude-sonnet-4-20250514';
       console.log('  Running deep extraction (Claude API)...');
       try {
-        const deep = await runDeepExtraction(graphs, { model: deepModel });
-        index = mergeDeepExtractionIntoIndex(index, deep);
+        deep = await runDeepExtraction(graphs, { model: deepModel });
         if (deep.insights.length > 0) {
           console.log(`  LLM insights (${deep.insights.length}):`);
           for (const line of deep.insights.slice(0, 5)) {
@@ -480,10 +415,14 @@ program
       }
     }
 
-    const minConf = parseFloat(opts.minConfidence);
-    index.strategies = index.strategies.filter((s) => s.confidence >= minConf);
-
-    saveStrategyIndex(dataDir, index, stratProject);
+    const index = await withWriteLock(dataDir, () => {
+      const existingIndex = loadStrategyIndex(dataDir, stratProject);
+      let updated = buildStrategyIndex(readScope(), projectLabel, existingIndex ?? undefined);
+      if (deep) updated = mergeDeepExtractionIntoIndex(updated, deep);
+      updated.strategies = updated.strategies.filter(strategy => strategy.confidence >= minConfidence);
+      saveStrategyIndex(dataDir, updated, stratProject);
+      return updated;
+    });
 
     const outPath = stratProject ? projectIndexPath(dataDir, stratProject) : legacyIndexPath(dataDir);
 
@@ -604,7 +543,7 @@ program
     console.log(`    ${jsonPath}`);
     console.log(`    ~${approxTokens} tokens`);
     console.log('');
-    console.log('  Claude Code will load CLAUDE_STRATEGIES.md on next session start.');
+    console.log('  To load this file directly, add @CLAUDE_STRATEGIES.md to your CLAUDE.md.');
   });
 
 // ─── report ──────────────────────────────────────────────────────────────────
@@ -702,7 +641,9 @@ program
   .option('-P, --strategy-project <path>', 'Show status for a per-project index')
   .action((opts) => {
     const cfg = loadProcmemConfig();
-    const dataDir = cfg.dataDir;
+    const project = normalizeProjectPath(opts.strategyProject ?? '.');
+    const enrollment = projectEnrollment(loadProcmemConfig(null).dataDir, project);
+    const dataDir = enrollment?.dataDir ?? cfg.dataDir;
 
     console.log('');
     console.log('  ◆ Procedural Memory — Status');
@@ -710,15 +651,17 @@ program
     console.log('');
 
     const graphs = loadGraphs(dataDir);
-    const strat = opts.strategyProject ? resolve(opts.strategyProject) : undefined;
-    const index = loadStrategyIndex(dataDir, strat);
+    const scopedIndex = loadStrategyIndex(dataDir, project);
+    const index = scopedIndex ?? (opts.strategyProject ? null : loadStrategyIndex(dataDir));
 
     console.log(`  Decision graphs:  ${graphs.length} sessions parsed (global store)`);
+    if (scopedIndex) console.log(`  Project index:    ${scopedIndex.project}`);
+    console.log(`  Auto recall:      ${enrollment?.enabled ? 'repo enrolled' : 'repo paused or never enrolled'}`);
 
     if (!index) {
       console.log('  Strategy index:   not built yet');
       console.log('');
-      console.log('  Run `engram analyze` then `engram extract` to get started.');
+      console.log('  Run `engram init` to get started.');
       return;
     }
 
@@ -744,233 +687,81 @@ program
     );
 
     if (daysSince > 7) {
-      console.log(`  ⚠ Index is ${daysSince} days old. Run \`engram analyze && engram extract\` to refresh.`);
+      const refresh = scopedIndex
+        ? '`engram init --no-hook` from this project'
+        : '`engram analyze && engram extract`';
+      console.log(`  ⚠ Index is ${daysSince} days old. Run ${refresh} to refresh.`);
     } else {
       console.log(`  ✓ Index is ${daysSince} day(s) old — fresh.`);
     }
 
-    if (graphs.length < 10) {
-      console.log(`  ⚠ Only ${graphs.length} sessions. Need ~10+ for reliable heuristics.`);
-    } else if (graphs.length < 30) {
-      console.log(`  ◐ ${graphs.length} sessions — decent. More = better strategies.`);
-    } else {
-      console.log(`  ✓ ${graphs.length} sessions — strong coverage.`);
+    if (index.sessionsAnalyzed < 10) {
+      console.log('  ⚠ Fewer than 10 sessions contributed to this index.');
     }
     console.log('');
 
-    // Strategy hit tracking
-    const hitData = computeHitEffectiveness(cfg.dataDir);
-    if (hitData.totalTracked > 0) {
-      console.log('  Strategy hit tracking:');
-      console.log(`    Sessions tracked:       ${hitData.totalTracked}`);
-      console.log(`    With strategies loaded:  ${hitData.withStrategies}`);
-      console.log(`    With pre-mortem:         ${hitData.withPreMortem}`);
-      console.log(`    With somatic markers:    ${hitData.withSomatic}`);
-      console.log(`    Avg strategies/session:  ${hitData.avgStrategiesLoaded}`);
-      console.log('');
+    if (scopedIndex) {
+      const recalls = readRecalls(dataDir, project);
+      if (recalls.length) console.log(`  Recorded recall:  ${recalls.length} sessions (latest 500 retained)`);
     }
   });
 
-// ─── doctor ──────────────────────────────────────────────────────────────────
-
-program
-  .command('doctor')
-  .description('Check Claude paths, data dir, built CLI, Stop hook, and optional API key')
-  .option('--strict', 'Exit 1 if data dir is not writable or dist/cli.js is missing')
-  .action((opts) => {
-    const cfg = loadProcmemConfig();
-    const errors: string[] = [];
-    const warnings: string[] = [];
-    const ok: string[] = [];
-
-    const major = parseInt(process.versions.node.split('.')[0] || '0', 10);
-    if (major < 20) {
-      errors.push(`Node.js 20+ required (found ${process.version})`);
-    } else {
-      ok.push(`Node ${process.version}`);
-    }
-
-    const projectsDir = join(cfg.claudeDir, 'projects');
-    if (existsSync(projectsDir)) {
-      try {
-        const n = discoverProjects(cfg.claudeDir).length;
-        ok.push(`Claude projects dir: ${projectsDir} (${n} project folder(s))`);
-      } catch {
-        warnings.push(`Claude projects dir exists but could not be read: ${projectsDir}`);
-      }
-    } else {
-      warnings.push(`No Claude projects dir at ${projectsDir} — install Claude Code and run a session first`);
-    }
-
-    try {
-      mkdirSync(cfg.dataDir, { recursive: true });
-      const probe = join(cfg.dataDir, '.engram-probe');
-      writeFileSync(probe, 'ok');
-      readFileSync(probe, 'utf-8');
-      unlinkSync(probe);
-      ok.push(`Data dir OK: ${cfg.dataDir}`);
-    } catch {
-      errors.push(`Cannot write to data dir: ${cfg.dataDir}`);
-    }
-
-    const distCli = join(packageRoot(), 'dist', 'cli.js');
-    if (existsSync(distCli)) {
-      ok.push(`Built CLI present: dist/cli.js`);
-    } else if (opts.strict) {
-      errors.push('dist/cli.js missing — run `npm run build` (required in strict mode)');
-    } else {
-      warnings.push('dist/cli.js missing — run `npm run build` (needed for reliable `engram hook`)');
-    }
-
-    if (process.env.ANTHROPIC_API_KEY) {
-      ok.push('ANTHROPIC_API_KEY is set (`extract --deep` available)');
-    } else {
-      ok.push('ANTHROPIC_API_KEY unset (heuristic extract only; optional for --deep)');
-    }
-
-    const settingsPath = join(cfg.claudeDir, 'settings.json');
-    if (existsSync(settingsPath)) {
-      try {
-        const settings = JSON.parse(readFileSync(settingsPath, 'utf-8')) as Record<string, unknown>;
-        const blob = JSON.stringify(settings.hooks ?? {});
-        if (blob.includes('hook-run') || blob.includes('engram')) {
-          ok.push('~/.claude/settings.json: Stop hook mentions engram / hook-run');
-        } else {
-          ok.push('~/.claude/settings.json exists (no engram Stop hook detected — run `engram hook`)');
-        }
-      } catch {
-        warnings.push('~/.claude/settings.json exists but is not valid JSON');
-      }
-    } else {
-      warnings.push('No ~/.claude/settings.json yet — run `engram hook` after build to auto-refresh strategies');
-    }
-
-    const graphsPath = join(cfg.dataDir, 'decision-graphs.json');
-    if (existsSync(graphsPath)) {
-      ok.push(`Decision graph store: ${graphsPath}`);
-    } else {
-      ok.push('No decision-graphs.json yet — run `engram analyze`');
-    }
-
-    console.log('');
-    console.log('  ◆ Procedural Memory — Doctor');
-    console.log('  ────────────────────────────');
-    console.log('');
-    for (const line of ok) console.log(`  ✓ ${line}`);
-    for (const line of warnings) console.log(`  ⚠ ${line}`);
-    for (const line of errors) console.log(`  ✗ ${line}`);
-    console.log('');
-
-    if (errors.length > 0) {
-      console.error(opts.strict ? '  Doctor failed strict checks.\n' : '  Fix errors above before using engram.\n');
-      process.exit(1);
-    }
-  });
+registerDoctor(program, builtCliPath());
 
 // ─── hook ────────────────────────────────────────────────────────────────────
 
 program
   .command('hook')
-  .description('Install Claude Code Stop hook for automatic analysis + inject')
-  .option('--uninstall', 'Remove the hook')
-  .option('--sync', 'Run hook synchronously (blocks until engram finishes; default is async)')
-  .action((opts) => {
-    const cfg = loadProcmemConfig();
-    const claudeDir = cfg.claudeDir;
-
-    console.log('');
-    console.log('  ◆ Procedural Memory — Hook Installation');
-    console.log('  ────────────────────────────────────────');
-    console.log('');
-
-    const settingsPath = join(claudeDir, 'settings.json');
-    let settings: Record<string, unknown> = {};
-
-    if (existsSync(settingsPath)) {
-      try {
-        settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-      } catch {
-        settings = {};
-      }
+  .description('Enable, inspect, or pause automatic memory for a repository')
+  .option('-r, --repo <path>', 'Repository to configure', '.')
+  .option('--status', 'Show hook status and this repo’s enrollment')
+  .option('--pause', 'Pause learning and recall for this repo')
+  .option('--uninstall', 'Remove Engram hooks from Claude Code settings')
+  .option('--sync', 'Wait for the Stop hook to finish (useful for claude -p)')
+  .action(async opts => {
+    if ([opts.status, opts.pause, opts.uninstall].filter(Boolean).length > 1) {
+      program.error('Choose one of --status, --pause, or --uninstall.');
     }
-
-    const hooks = (settings.hooks || {}) as Record<string, unknown[]>;
-
-    const hookCmd = resolveHookCommand();
-    const isProcmemHook = (h: Record<string, unknown>) => {
-      const entries = (h.hooks || []) as Array<Record<string, unknown>>;
-      return entries.some(
-        (e) =>
-          String(e.command || '').includes('hook-run') ||
-          String(e.command || '').includes('engram')
-      );
-    };
-
+    const project = normalizeProjectPath(opts.repo);
+    const cfg = loadProcmemConfig(project);
+    const registryDir = loadProcmemConfig(null).dataDir;
+    const hookConfig = { claudeDir: cfg.claudeDir, registryDir, cliPath: builtCliPath() };
+    if (opts.status) {
+      const status = configureHooks({ ...hookConfig, inspect: true });
+      console.log(status.path);
+      console.log(`  UserPromptSubmit: ${status.prompt ? 'installed' : 'missing'}`);
+      console.log(`  Stop:             ${status.stop ? 'installed' : 'missing'}`);
+      console.log(`  This repo:        ${enrolledDataDir(registryDir, project) ? 'enrolled' : 'paused or never enrolled'}`);
+      if (status.disabled) console.log('  Claude Code has hooks disabled in user settings.');
+      if (status.legacyStart) console.log('  Legacy start hook found. Run `engram init` to migrate.');
+      if (status.issues.length) {
+        for (const issue of status.issues) console.log(`  ⚠ ${issue}`);
+        console.log('  Run `engram hook` to refresh.');
+      }
+      return;
+    }
+    if (opts.pause) {
+      if (enrolledDataDir(registryDir, project)) {
+        await withWriteLock(registryDir, () => setEnrollment(registryDir, project));
+      }
+      console.log('Automatic recall and learning paused for this repo.');
+      return;
+    }
+    if (!opts.uninstall) {
+      requireDirectory(project, 'Project root');
+      requireBuiltCli();
+    }
+    const result = await withWriteLock(registryDir, () => {
+      if (!opts.uninstall) enrolledDataDir(registryDir, project);
+      const updated = configureHooks({ ...hookConfig, uninstall: opts.uninstall, sync: opts.sync });
+      if (!opts.uninstall) setEnrollment(registryDir, project, cfg.dataDir);
+      return updated;
+    });
     if (opts.uninstall) {
-      if (hooks.Stop) {
-        hooks.Stop = (hooks.Stop as Array<Record<string, unknown>>).filter((h) => !isProcmemHook(h));
-        if ((hooks.Stop as unknown[]).length === 0) delete hooks.Stop;
-      }
-      settings.hooks = hooks;
-      if (!existsSync(dirname(settingsPath))) mkdirSync(dirname(settingsPath), { recursive: true });
-      writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
-      console.log('  ✓ Hook removed.');
-      return;
+      console.log(result.changed ? `Engram hooks removed from ${result.path}` : 'Engram hooks already absent.');
+    } else {
+      console.log(`Automatic recall and learning enabled for ${project}`);
     }
-
-    const stopHookEntry = {
-      matcher: '',
-      hooks: [
-        {
-          type: 'command',
-          command: hookCmd,
-          ...(!opts.sync ? { async: true } : {}),
-        },
-      ],
-    };
-
-    const existing = (hooks.Stop || []) as Array<Record<string, unknown>>;
-    const alreadyInstalled = existing.some((h) => isProcmemHook(h));
-
-    if (alreadyInstalled) {
-      console.log('  ✓ Hook already installed.');
-      return;
-    }
-
-    // Install Stop hook
-    if (!hooks.Stop) hooks.Stop = [];
-    (hooks.Stop as unknown[]).push(stopHookEntry);
-
-    // Install Start hook (strategy hit tracking)
-    const startCmd = hookCmd.replace('hook-run', 'hook-start');
-    const isEngramStartHook = (h: Record<string, unknown>) => {
-      const entries = (h.hooks || []) as Array<Record<string, unknown>>;
-      return entries.some(e => String(e.command || '').includes('hook-start'));
-    };
-    const existingStart = (hooks.Start || []) as Array<Record<string, unknown>>;
-    if (!existingStart.some(h => isEngramStartHook(h))) {
-      if (!hooks.Start) hooks.Start = [];
-      (hooks.Start as unknown[]).push({
-        matcher: '',
-        hooks: [{ type: 'command', command: startCmd, async: true }],
-      });
-    }
-
-    settings.hooks = hooks;
-
-    if (!existsSync(dirname(settingsPath))) mkdirSync(dirname(settingsPath), { recursive: true });
-    writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
-    console.log(`  ✓ Installed hooks in ${settingsPath}`);
-    console.log(`    Stop hook:  ${hookCmd} (refreshes strategies after session)`);
-    console.log(`    Start hook: ${startCmd} (tracks which strategies were loaded)`);
-    console.log(opts.sync ? '    Mode:    synchronous' : '    Mode:    async (non-blocking)');
-    console.log('');
-    console.log('  The feedback loop is now closed:');
-    console.log('    Start → snapshot loaded strategies');
-    console.log('    Stop  → correlate with session outcome');
-    console.log('    Use `engram status` to see hit tracking data.');
-    console.log('');
-    console.log('  Run `engram hook --uninstall` to remove.');
   });
 
 // ─── metacognize ──────────────────────────────────────────────────────────────
@@ -1000,6 +791,7 @@ program
     }
 
     const stratProject = opts.strategyProject ? resolve(opts.strategyProject) : undefined;
+    const stateDir = projectStateDir(dataDir, stratProject);
     if (stratProject) {
       graphs = filterGraphsByProject(graphs, stratProject);
       if (graphs.length === 0) {
@@ -1060,7 +852,7 @@ program
 
     // ─── Persist metacognitive store ──────────────────────────────────
 
-    let store = loadMetacognitiveStore(dataDir) || emptyMetacognitiveStore();
+    let store = loadMetacognitiveStore(stateDir) || emptyMetacognitiveStore();
     store.fingerprint = fingerprint;
     store.reflections = reflections;
     store.temporalProfile = temporalProfile;
@@ -1068,7 +860,7 @@ program
     store.recentIntents = graphs.slice(-20).map(g => classifySessionIntent(g));
 
     if (!opts.dryRun) {
-      saveMetacognitiveStore(dataDir, store);
+      saveMetacognitiveStore(stateDir, store);
     }
 
     // ─── Generate enhanced CLAUDE_STRATEGIES.md ───────────────────────
@@ -1096,7 +888,7 @@ program
       });
 
       // Build consciousness data if store exists
-      const conStore = loadConsciousnessStore(dataDir);
+      const conStore = loadConsciousnessStore(stateDir);
       const lastIntent = store.recentIntents[store.recentIntents.length - 1] || {
         taskType: 'unknown' as const, secondaryTypes: [], complexity: 'moderate' as const,
         confidence: 0.1, signals: [], domains: [], estimatedFileScope: 'cross-module' as const,
@@ -1510,6 +1302,7 @@ program
     }
 
     const stratProject = opts.strategyProject ? resolve(opts.strategyProject) : undefined;
+    const stateDir = projectStateDir(dataDir, stratProject);
     if (stratProject) {
       graphs = filterGraphsByProject(graphs, stratProject);
       if (graphs.length === 0) {
@@ -1522,8 +1315,8 @@ program
     console.log('');
 
     // Load existing stores
-    const metaStore = loadMetacognitiveStore(dataDir) || emptyMetacognitiveStore();
-    let consciousnessStore = loadConsciousnessStore(dataDir) || emptyConsciousnessStore();
+    const metaStore = loadMetacognitiveStore(stateDir) || emptyMetacognitiveStore();
+    let consciousnessStore = loadConsciousnessStore(stateDir) || emptyConsciousnessStore();
 
     // ─── Layer 1: Metacognition ────────────────────────────────────────
     const fingerprint = buildCognitiveFingerprint(graphs);
@@ -1595,8 +1388,8 @@ program
     // ─── Persist ────────────────────────────────────────────────────────
 
     if (!opts.dryRun) {
-      saveMetacognitiveStore(dataDir, metaStore);
-      saveConsciousnessStore(dataDir, consciousnessStore);
+      saveMetacognitiveStore(stateDir, metaStore);
+      saveConsciousnessStore(stateDir, consciousnessStore);
     }
 
     // ─── Output ─────────────────────────────────────────────────────────
@@ -1721,4 +1514,7 @@ function printGraphStats(graphs: DecisionGraph[]): void {
 
 // ─── Run ─────────────────────────────────────────────────────────────────────
 
-program.parse();
+program.parseAsync().catch(error => {
+  console.error(`engram: ${error instanceof Error ? error.message : error}`);
+  process.exitCode = 1;
+});

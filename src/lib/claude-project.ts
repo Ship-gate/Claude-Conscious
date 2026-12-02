@@ -3,7 +3,17 @@
  * Project folders under ~/.claude/projects/ use a slug: -Users-foo-bar-baz
  */
 
-import { basename, dirname } from 'path';
+import { realpathSync } from 'fs';
+import { basename, dirname, resolve } from 'path';
+
+export function normalizeProjectPath(path: string): string {
+  const absolute = resolve(path);
+  try {
+    return realpathSync.native(absolute);
+  } catch {
+    return absolute;
+  }
+}
 
 /**
  * Decode a Claude projects directory basename into a filesystem path string.

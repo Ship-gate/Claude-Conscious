@@ -11,6 +11,8 @@
  * LLM mode runs on top for nuanced cross-session pattern detection.
  */
 
+import { createHash } from 'crypto';
+import { posix } from 'path';
 import {
   type DecisionGraph,
   type DecisionNode,
@@ -18,7 +20,6 @@ import {
   type AntiPattern,
   type OptimalPath,
   type StrategyIndex,
-  type StrategyScope,
 } from '../types/decision-graph';
 
 // ─── Heuristic Pattern Extraction (no LLM needed) ───────────────────────────
@@ -28,148 +29,100 @@ import {
  * got corrected (by user or self), and then found the right answer.
  */
 export function extractAntiPatterns(graphs: DecisionGraph[]): AntiPattern[] {
-  const patternMap = new Map<string, {
-    incorrectFiles: string[];
-    correctFiles: string[];
-    occurrences: Array<{
-      sessionId: string;
-      wastedSteps: number;
-      correctionSource: 'user' | 'self' | 'test_failure';
-    }>;
-  }>();
+  const patterns = new Map<string, { before: string[]; after: string[]; occurrences: AntiPattern['occurrences'] }>();
 
   for (const graph of graphs) {
-    const { nodes, edges } = graph;
-
-    // Find correction/backtrack nodes
+    const { nodes } = graph;
+    const seen = new Set<string>();
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i];
       if (node.type !== 'correction' && node.type !== 'backtrack') continue;
 
-      // Look backwards: what files was the agent working on before the correction?
-      const beforeCorrection: DecisionNode[] = [];
-      for (let j = i - 1; j >= 0 && j >= i - 5; j--) {
-        if (nodes[j].type === 'user_request' || nodes[j].type === 'correction') break;
-        beforeCorrection.push(nodes[j]);
+      const beforeNodes: DecisionNode[] = [];
+      for (let j = i - 1; j >= Math.max(0, i - 5); j--) {
+        if (nodes[j].type === 'user_request' || nodes[j].type === 'correction' || nodes[j].type === 'backtrack') break;
+        beforeNodes.push(nodes[j]);
       }
-
-      // Look forwards: what files were part of the resolution?
-      const afterCorrection: DecisionNode[] = [];
-      for (let j = i + 1; j < nodes.length && j <= i + 10; j++) {
-        afterCorrection.push(nodes[j]);
+      const afterNodes: DecisionNode[] = [];
+      for (let j = i + 1; j < Math.min(nodes.length, i + 11); j++) {
+        if (['user_request', 'correction', 'escalation'].includes(nodes[j].type)) break;
+        afterNodes.push(nodes[j]);
       }
+      const after = projectFiles(afterNodes.flatMap(editPaths), graph.project).sort();
+      const before = projectFiles(beforeNodes.flatMap(n => n.filesTouched), graph.project)
+        .filter(file => !after.includes(file)).sort();
 
-      const incorrectFiles = [...new Set(beforeCorrection.flatMap(n => n.filesTouched).map(normalizePath).filter(isUsefulPath))];
-      const correctFiles = [...new Set(afterCorrection.flatMap(n => n.filesTouched).map(normalizePath).filter(isUsefulPath))];
+      if (!before.length || !after.length) continue;
+      const key = stableId('detour', [before, after]);
+      if (seen.has(key)) continue;
+      seen.add(key);
 
-      if (incorrectFiles.length === 0 && correctFiles.length === 0) continue;
-
-      // Create a fingerprint for this pattern
-      const fingerprint = `${incorrectFiles.sort().join(',')}→${correctFiles.sort().join(',')}`;
-
-      if (!patternMap.has(fingerprint)) {
-        patternMap.set(fingerprint, {
-          incorrectFiles,
-          correctFiles,
-          occurrences: [],
-        });
-      }
-
-      // Count wasted steps (actions between start of wrong path and correction)
-      const wastedSteps = beforeCorrection.filter(n => n.type === 'action').length;
-
-      patternMap.get(fingerprint)!.occurrences.push({
+      const pattern = patterns.get(key) ?? { before, after, occurrences: [] };
+      if (pattern.occurrences.some(evidence => evidence.sessionId === graph.sessionId)) continue;
+      pattern.occurrences.push({
         sessionId: graph.sessionId,
-        wastedSteps,
+        wastedSteps: beforeNodes.filter(n => n.type === 'action').length,
         correctionSource: node.type === 'correction' ? 'user' : 'self',
       });
+      patterns.set(key, pattern);
     }
   }
 
-  // Only keep patterns that occurred more than once
-  const antiPatterns: AntiPattern[] = [];
-  let apIndex = 0;
-
-  for (const [, data] of patternMap) {
-    if (data.occurrences.length < 2) continue;
-
-    const avgWasted = data.occurrences.reduce((sum, o) => sum + o.wastedSteps, 0) / data.occurrences.length;
-
-    antiPatterns.push({
-      id: `ap_${apIndex++}`,
-      triggerDescription: `Files investigated: ${data.incorrectFiles.join(', ')}`,
-      incorrectApproach: `Agent investigated ${data.incorrectFiles.join(', ')} but resolution was elsewhere`,
-      correctApproach: `Resolution files were: ${data.correctFiles.join(', ')}`,
-      avgWastedSteps: Math.round(avgWasted * 10) / 10,
+  return [...patterns.entries()].filter(([, data]) => data.occurrences.length >= 2).map(([id, data]) => {
+    const average = data.occurrences.reduce((sum, evidence) => sum + evidence.wastedSteps, 0) / data.occurrences.length;
+    return {
+      id,
+      triggerDescription: `Investigated first: ${data.before.join(', ')}`,
+      incorrectApproach: `First investigated ${data.before.join(', ')}`,
+      correctApproach: `Later targeted edits in ${data.after.join(', ')}`,
+      avgWastedSteps: Math.round(average * 10) / 10,
       occurrences: data.occurrences,
-    });
-  }
-
-  return antiPatterns.sort((a, b) => b.occurrences.length - a.occurrences.length);
+      derivedStrategyId: id,
+    };
+  }).sort((a, b) => b.occurrences.length - a.occurrences.length || a.id.localeCompare(b.id));
 }
 
-/**
- * Extract module-level convergence patterns:
- * "When working in directory X, the agent always ends up touching files Y and Z"
- */
+export function editPaths(node: DecisionNode): string[] {
+  if (node.filesEdited) return node.filesEdited;
+  const tool = node.toolCall;
+  // The original graph format only retained the first tool in a message.
+  if (!tool || !['Write', 'Edit', 'MultiEdit'].includes(tool.name)) return [];
+  const path = tool.input.file_path ?? tool.input.path;
+  return typeof path === 'string' ? [path] : [];
+}
+
+/** Count files per distinct session within a directory. */
 export function extractConvergencePatterns(
   graphs: DecisionGraph[]
 ): Array<{ module: string; frequentFiles: Array<{ file: string; frequency: number }>; sessionCount: number }> {
-  // Group sessions by which directories they touch
-  const moduleSessionMap = new Map<string, Map<string, number>>();
-
+  const modules = new Map<string, Map<string, Set<string>>>();
   for (const graph of graphs) {
-    const allFiles = [
+    const files = projectFiles([
       ...graph.metrics.filesModifiedAsResolution,
       ...graph.metrics.filesInvestigatedNotResolution,
-    ].map(normalizePath).filter(isUsefulPath);
-
-    // Extract directory modules (2 levels deep)
-    const modules = new Set<string>();
-    for (const file of allFiles) {
-      const parts = file.split('/').filter(Boolean);
-      if (parts.length >= 2) {
-        modules.add(parts.slice(0, 2).join('/'));
-      }
-    }
-
-    for (const mod of modules) {
-      if (!moduleSessionMap.has(mod)) {
-        moduleSessionMap.set(mod, new Map());
-      }
-      const fileMap = moduleSessionMap.get(mod)!;
-
-      // Track which files were touched in this module area
-      const moduleFiles = allFiles.filter(f => f.includes(mod));
-      for (const file of moduleFiles) {
-        fileMap.set(file, (fileMap.get(file) || 0) + 1);
-      }
+    ], graph.project);
+    for (const file of files) {
+      const module = file.split('/').slice(0, 2).join('/');
+      const directory = module === file ? posix.dirname(file) : module;
+      const sessions = modules.get(directory) ?? new Map<string, Set<string>>();
+      const touched = sessions.get(graph.sessionId) ?? new Set<string>();
+      touched.add(file);
+      sessions.set(graph.sessionId, touched);
+      modules.set(directory, sessions);
     }
   }
 
-  const patterns: Array<{
-    module: string;
-    frequentFiles: Array<{ file: string; frequency: number }>;
-    sessionCount: number;
-  }> = [];
-
-  for (const [module, fileMap] of moduleSessionMap) {
-    // Skip modules that are user home dirs or noise
-    if (/^Users\/|^home\/|^private\/|^tmp\//.test(module)) continue;
-    const totalSessions = Math.max(...fileMap.values());
-    if (totalSessions < 2) continue;
-
-    const frequentFiles = [...fileMap.entries()]
-      .map(([file, count]) => ({ file, frequency: count / totalSessions }))
-      .filter(f => f.frequency >= 0.5) // File appears in 50%+ of sessions in this module
-      .sort((a, b) => b.frequency - a.frequency);
-
-    if (frequentFiles.length > 0) {
-      patterns.push({ module, frequentFiles, sessionCount: totalSessions });
+  return [...modules.entries()].filter(([, sessions]) => sessions.size >= 2).map(([module, sessions]) => {
+    const counts = new Map<string, number>();
+    for (const files of sessions.values()) {
+      for (const file of files) counts.set(file, (counts.get(file) ?? 0) + 1);
     }
-  }
-
-  return patterns;
+    const frequentFiles = [...counts.entries()]
+      .map(([file, count]) => ({ file, frequency: count / sessions.size }))
+      .filter(file => file.frequency >= 0.5)
+      .sort((a, b) => b.frequency - a.frequency || a.file.localeCompare(b.file));
+    return { module, frequentFiles, sessionCount: sessions.size };
+  });
 }
 
 /**
@@ -225,93 +178,122 @@ export function synthesizeStrategies(
   convergencePatterns: ReturnType<typeof extractConvergencePatterns>,
   graphs: DecisionGraph[]
 ): Strategy[] {
+  const byId = new Map(graphs.map(graph => [graph.sessionId, graph]));
   const strategies: Strategy[] = [];
-  let stratIndex = 0;
-  const now = new Date().toISOString();
 
-  // Strategy from anti-patterns
-  for (const ap of antiPatterns) {
-    const confidence = Math.min(0.95, 0.5 + (ap.occurrences.length * 0.1));
-
+  for (const pattern of antiPatterns) {
+    const files = pathsInDescription(pattern.incorrectApproach);
+    const targets = pathsInDescription(pattern.correctApproach);
+    const markers = [...new Set([...files, ...targets])];
+    const evidence = uniqueEvidence(pattern.occurrences.map(entry => ({
+      sessionId: entry.sessionId,
+      timestamp: observationDate(byId.get(entry.sessionId)),
+      outcome: 'confirmed',
+      summary: `${entry.wastedSteps} actions before ${entry.correctionSource === 'user' ? 'a user correction' : 'a backtrack'}`,
+    })));
     strategies.push({
-      id: `strat_${stratIndex++}`,
+      id: pattern.derivedStrategyId ?? stableId('detour', [pattern.incorrectApproach, pattern.correctApproach]),
       triggerPattern: {
-        filePatterns: [...new Set([...ap.incorrectApproach.match(/[\w./]+\.\w+/g) || []])],
+        filePatterns: markers,
         errorPatterns: [],
-        moduleAreas: extractModuleAreas(ap.incorrectApproach),
-        promptKeywords: extractKeywords(ap.triggerDescription),
+        moduleAreas: [...new Set(markers.map(file => posix.dirname(file)))],
+        promptKeywords: [],
       },
       content: [
-        `⚠️ Known anti-pattern (${ap.occurrences.length} occurrences, avg ${ap.avgWastedSteps} wasted steps):`,
-        `When investigating: ${ap.incorrectApproach}`,
-        `Resolution is typically: ${ap.correctApproach}`,
-        `Check the resolution files first to save ~${Math.round(ap.avgWastedSteps)} steps.`,
+        `Check ${targets.join(', ') || 'the later edit'} first.`,
+        `${pattern.incorrectApproach}. ${pattern.correctApproach} after ${evidence.length} historical redirects.`,
       ].join('\n'),
-      scope: 'project' as StrategyScope,
-      confidence,
-      supportingEvidence: ap.occurrences.map(o => ({
-        sessionId: o.sessionId,
-        timestamp: now,
-        outcome: 'confirmed' as const,
-        summary: `Wasted ${o.wastedSteps} steps, corrected by ${o.correctionSource}`,
-      })),
-      createdAt: now,
-      lastValidated: now,
-      decayRatePerDay: 0.002, // ~5% per month
+      suggestedFiles: targets,
+      scope: 'project',
+      confidence: Math.min(0.95, 0.5 + evidence.length * 0.1),
+      supportingEvidence: evidence,
+      ...evidenceDates(evidence),
+      decayRatePerDay: 0.002,
       injectionCount: 0,
       successCount: 0,
       tags: ['anti-pattern', 'auto-extracted'],
     });
   }
 
-  // Strategy from convergence patterns
-  for (const cp of convergencePatterns) {
-    const topFiles = cp.frequentFiles.slice(0, 5);
-    // Skip single-file checkpoints — they're trivially obvious
-    if (topFiles.length < 2) continue;
-    const confidence = Math.min(0.9, 0.4 + (cp.sessionCount * 0.05));
-
-    // Find actual sessions that touched this module for evidence
-    const moduleSessions = graphs.filter(g => {
-      const files = [...g.metrics.filesModifiedAsResolution, ...g.metrics.filesInvestigatedNotResolution]
-        .map(normalizePath);
-      return files.some(f => f.includes(cp.module));
-    });
+  for (const pattern of convergencePatterns) {
+    const files = pattern.frequentFiles.slice(0, 5);
+    if (files.length < 2) continue;
+    const evidence = uniqueEvidence(graphs.filter(graph =>
+      projectFiles([
+        ...graph.metrics.filesModifiedAsResolution,
+        ...graph.metrics.filesInvestigatedNotResolution,
+      ], graph.project).some(file => file.startsWith(`${pattern.module}/`))
+    ).map(graph => ({
+      sessionId: graph.sessionId,
+      timestamp: observationDate(graph),
+      outcome: 'confirmed',
+      summary: `Session touched ${pattern.module}`,
+    })));
 
     strategies.push({
-      id: `strat_${stratIndex++}`,
+      id: stableId('checkpoint', pattern.module),
       triggerPattern: {
-        filePatterns: topFiles.map(f => f.file),
+        filePatterns: files.map(file => file.file),
         errorPatterns: [],
-        moduleAreas: [cp.module],
-        promptKeywords: cp.module.split('/').filter(p => p.length > 2),
+        moduleAreas: [pattern.module],
+        promptKeywords: [],
       },
       content: [
-        `📋 Module checkpoint for ${cp.module} (based on ${cp.sessionCount} sessions):`,
-        `When entering this module, preload context on:`,
-        ...topFiles.map(f => `  - ${f.file} (touched in ${Math.round(f.frequency * 100)}% of sessions)`),
+        `Check related files in ${pattern.module} together.`,
+        ...files.map(({ file, frequency }) => `- ${file} (${Math.round(frequency * 100)}% of sessions in this directory)`),
       ].join('\n'),
-      scope: 'project' as StrategyScope,
-      confidence,
-      supportingEvidence: moduleSessions.slice(0, 5).map(g => ({
-        sessionId: g.sessionId,
-        timestamp: g.startTime,
-        outcome: 'confirmed' as const,
-        summary: `Session touched ${cp.module} module`,
-      })),
-      createdAt: now,
-      lastValidated: now,
+      suggestedFiles: files.map(file => file.file),
+      scope: 'project',
+      confidence: Math.min(0.90, 0.4 + evidence.length * 0.05),
+      supportingEvidence: evidence,
+      ...evidenceDates(evidence),
       decayRatePerDay: 0.002,
       injectionCount: 0,
       successCount: 0,
       tags: ['convergence', 'module-checkpoint', 'auto-extracted'],
     });
   }
-
   return strategies;
 }
 
-// ─── Helper Functions ────────────────────────────────────────────────────────
+function stableId(kind: string, key: unknown): string {
+  return `${kind}-${createHash('sha256').update(JSON.stringify(key)).digest('hex').slice(0, 12)}`;
+}
+
+function observationDate(graph?: DecisionGraph): string {
+  const time = Date.parse(graph?.endTime || graph?.startTime || '');
+  return Number.isFinite(time) ? new Date(time).toISOString() : '';
+}
+
+function evidenceDates(evidence: Strategy['supportingEvidence']) {
+  const dates = evidence.map(entry => entry.timestamp).filter(Boolean).sort();
+  return { createdAt: dates[0] ?? '', lastValidated: dates.at(-1) ?? '' };
+}
+
+function uniqueEvidence(evidence: Strategy['supportingEvidence']): Strategy['supportingEvidence'] {
+  return [...new Map(evidence.filter(entry => entry.sessionId).map(entry => [entry.sessionId, entry])).values()]
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp) || a.sessionId.localeCompare(b.sessionId));
+}
+
+function pathsInDescription(text: string): string[] {
+  return text.replace(/^(?:First investigated |Later targeted edits in |Agent investigated |Resolution files were: )/, '')
+    .replace(/ but resolution was elsewhere$/, '').split(', ').filter(isUsefulPath);
+}
+
+export function projectFiles(files: string[], project: string): string[] {
+  const root = project.replace(/\\/g, '/').replace(/\/$/, '');
+  const absolute = /^(?:[a-z]:)?\//i;
+  const caseInsensitive = /^[a-z]:\//i.test(root);
+  const inside = (file: string) => caseInsensitive
+    ? file.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+    : file.startsWith(`${root}/`);
+  return [...new Set(files.map(file => {
+    const path = posix.normalize(file.replace(/\\/g, '/'));
+    if (!absolute.test(path)) return path;
+    if (inside(path)) return path.slice(root.length + 1);
+    return absolute.test(root) ? '' : normalizePath(path);
+  }).filter(isUsefulPath))];
+}
 
 /**
  * Normalize a file path to project-relative form.
@@ -339,16 +321,15 @@ function normalizePath(filePath: string): string {
 function isUsefulPath(filePath: string): boolean {
   const p = normalizePath(filePath);
   // Filter out non-path strings (regex, globs with special chars)
-  if (/[*|?{}()\\^$]/.test(p)) return false;
+  if (/[*|?{}()\\^$,`<>\x00-\x1f\x7f]/.test(p)) return false;
   // Filter out build artifacts, lock files, hidden dirs
-  if (/\/(node_modules|dist|\.git|\.cache|\.next|\.turbo)\//.test(p)) return false;
-  if (/^\./.test(p)) return false;
+  if (/(^|\/)(node_modules|dist|\.git|\.cache|\.next|\.turbo)\//.test(p)) return false;
+  if (/(^|\/)\.(?!github\/)/.test(p)) return false;
+  if (/[\p{Cf}]/u.test(p)) return false;
   // Must have at least one slash (a real path, not a bare filename)
   if (!p.includes('/')) return false;
   // Filter out paths that still look like user home dirs after normalization
   if (/^Users\/|^home\/|^private\//.test(p)) return false;
-  // Filter out .claude internal files and plan files
-  if (/\.claude\//.test(p)) return false;
   // Must start with a project-like directory (src, packages, lib, app, etc.)
   // or a recognizable code path
   if (!/^(src|lib|app|packages|components|services|utils|middleware|routes|api|tests|scripts|config|public|assets|views|controllers|models|schemas|prisma|drizzle|supabase|docker|\.github|code-extension|vscode-extension)\//i.test(p)) {
@@ -360,19 +341,6 @@ function isUsefulPath(filePath: string): boolean {
   return true;
 }
 
-function extractModuleAreas(text: string): string[] {
-  const dirMatches = text.match(/(?:src|lib|app|components|services|utils|middleware|routes|api|packages)\/[\w-]+/g);
-  return [...new Set(dirMatches || [])];
-}
-
-function extractKeywords(text: string): string[] {
-  return text
-    .toLowerCase()
-    .split(/[\s,./]+/)
-    .filter(w => w.length > 3 && !['the', 'and', 'for', 'was', 'were', 'that', 'this', 'with'].includes(w))
-    .slice(0, 10);
-}
-
 // ─── Build Full Strategy Index ───────────────────────────────────────────────
 
 /**
@@ -382,81 +350,52 @@ function extractKeywords(text: string): string[] {
 export function buildStrategyIndex(
   graphs: DecisionGraph[],
   projectName: string,
-  existingIndex?: StrategyIndex
+  existingIndex?: StrategyIndex,
+  now = new Date()
 ): StrategyIndex {
-  // Extract patterns
-  const antiPatterns = extractAntiPatterns(graphs);
-  const convergencePatterns = extractConvergencePatterns(graphs);
-  const optimalPaths = extractOptimalPaths(graphs);
-  const strategies = synthesizeStrategies(antiPatterns, convergencePatterns, graphs);
-
-  // If existing index, merge strategies (keep existing, add new, update confidence)
-  let mergedStrategies = strategies;
-  if (existingIndex) {
-    mergedStrategies = mergeStrategies(existingIndex.strategies, strategies);
+  const sessions = [...new Map(graphs.map(graph => [graph.sessionId, graph])).values()];
+  const antiPatterns = extractAntiPatterns(sessions);
+  const strategies = synthesizeStrategies(antiPatterns, extractConvergencePatterns(sessions), sessions);
+  const existing = new Map(existingIndex?.strategies.map(strategy => [strategy.id, strategy]));
+  for (const strategy of strategies) {
+    const prior = existing.get(strategy.id);
+    const observedAt = Date.parse(strategy.lastValidated);
+    const daysOld = Number.isFinite(observedAt) ? Math.max(0, (now.getTime() - observedAt) / 86_400_000) : 0;
+    strategy.confidence = Math.max(0.1, strategy.confidence - strategy.decayRatePerDay * daysOld);
+    if (prior) {
+      strategy.injectionCount = prior.injectionCount;
+      strategy.successCount = prior.successCount;
+    }
   }
-
-  // Apply confidence decay to all strategies
-  const now = new Date();
-  for (const s of mergedStrategies) {
-    const daysSinceValidation = (now.getTime() - new Date(s.lastValidated).getTime()) / (1000 * 60 * 60 * 24);
-    s.confidence = Math.max(0.1, s.confidence - (s.decayRatePerDay * daysSinceValidation));
-  }
-
+  // The local corpus is the source of truth for heuristics. Rebuilding it cannot add evidence.
+  const manual = (existingIndex?.strategies ?? []).filter(strategy => !strategy.tags.includes('auto-extracted'));
   return {
     project: projectName,
     lastConsolidated: now.toISOString(),
-    sessionsAnalyzed: graphs.length,
-    strategies: mergedStrategies.sort((a, b) => b.confidence - a.confidence),
+    sessionsAnalyzed: sessions.length,
+    strategies: [...strategies, ...manual].sort((a, b) => b.confidence - a.confidence || a.id.localeCompare(b.id)),
     antiPatterns,
-    optimalPaths,
+    optimalPaths: extractOptimalPaths(sessions),
     schemaVersion: 1,
   };
 }
 
-/**
- * Merge existing strategies with newly extracted ones.
- * Existing strategies with matching trigger patterns get their confidence reinforced.
- * New strategies that don't match any existing ones are added.
- */
-function mergeStrategies(existing: Strategy[], incoming: Strategy[]): Strategy[] {
-  const merged = [...existing];
-
-  for (const newStrat of incoming) {
-    // Check if this strategy already exists (by overlapping trigger patterns)
-    const match = merged.find(e =>
-      e.triggerPattern.moduleAreas.some(m =>
-        newStrat.triggerPattern.moduleAreas.includes(m)
-      ) &&
-      e.triggerPattern.filePatterns.some(f =>
-        newStrat.triggerPattern.filePatterns.includes(f)
-      )
-    );
-
-    if (match) {
-      // Reinforce existing strategy
-      match.confidence = Math.min(0.95, match.confidence + 0.05);
-      match.lastValidated = new Date().toISOString();
-      match.supportingEvidence.push(...newStrat.supportingEvidence);
-    } else {
-      // Add as new strategy
-      merged.push(newStrat);
-    }
-  }
-
-  return merged;
-}
-
-/**
- * Merge LLM deep-extraction output into an existing heuristic index.
- */
 export function mergeDeepExtractionIntoIndex(
   index: StrategyIndex,
   deep: { strategies: Strategy[]; antiPatterns: AntiPattern[] }
 ): StrategyIndex {
+  const strategies = new Map(index.strategies.map(strategy => [strategy.id, strategy]));
+  for (const strategy of deep.strategies) {
+    const id = strategy.tags.includes('llm-extracted') ? stableId('deep', strategy.content) : strategy.id;
+    strategies.set(id, {
+      ...strategy,
+      id,
+      supportingEvidence: uniqueEvidence(strategy.supportingEvidence),
+    });
+  }
   return {
     ...index,
-    strategies: mergeStrategies(index.strategies, deep.strategies),
+    strategies: [...strategies.values()],
     antiPatterns: [...index.antiPatterns, ...deep.antiPatterns],
   };
 }

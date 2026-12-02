@@ -1,336 +1,62 @@
 # Claude Conscious
 
-**Procedural memory, metacognition, and consciousness for Claude Code.**
+**Local memory for Claude Code.**
 
-Your agent's 100th session should be better than its 1st.
+Claude Conscious ships `engram`, a CLI that learns from repeated detours in your Claude Code sessions. When a new task resembles past work, Engram suggests where to look first and lets you inspect the sessions behind the suggestion.
 
-## Abstract
+[User guide](https://github.com/Ship-gate/Claude-Conscious/blob/main/docs/guide.md) · [Changelog](https://github.com/Ship-gate/Claude-Conscious/blob/main/CHANGELOG.md) · [npm](https://www.npmjs.com/package/claude-conscious)
 
-Current LLM agent memory systems store declarative knowledge — facts, preferences, corrections. An agent told "I prefer TypeScript" remembers that fact forever. But told to fix an auth bug, it investigates the same wrong files every time, takes the same wrong turns, and requires the same corrections. It has memory but no *skill*.
+## Try the demo
 
-Procedural Memory extracts **outcome-weighted decision patterns** from agent session histories and injects them as contextual heuristics, enabling measurable improvement in agent performance over time.
-
-### Baseline Metrics (118 real sessions, 25 days)
-
-| Metric | Value |
-|--------|-------|
-| Sessions analyzed | 118 across 25 projects |
-| Avg tool calls / session | 64 |
-| Avg backtracks / session | 0.2 |
-| User corrections / session | 0.1 |
-| Apparent success rate | 98% |
-| Strategies extracted | 17 |
-| Strategy hit rate | 99.2% (path-overlap proxy) |
-| Somatic markers generated | 50 (29 danger, 15 confidence) |
-| Pre-mortem prediction accuracy | Correctly predicted failure in 1/1 failed sessions tested via `replay` |
-
-> **Note on before/after comparison**: Organic session data has a natural confound — later sessions tend to be more complex (longer, more tool calls) as users tackle more ambitious tasks. A valid A/B comparison requires controlled conditions. The `report` command provides cohort splits, but results should be interpreted with this confound in mind. The `replay` command provides per-session prediction accuracy as a complementary signal.
-
-## How It Works
-
-A four-stage pipeline runs offline against Claude Code session transcripts, with two optional higher-order layers:
-
-```
-~/.claude/projects/{project}/{session}.jsonl
-    │
-    ▼
-┌─────────────────────────────────────────────────────────┐
-│  Stage 1: Transcript Parser                             │
-│  JSONL → DecisionGraph[]                                │
-│  Classifies: corrections, backtracks, false leads       │
-└─────────────────────────────────────────────────────────┘
-    │
-    ▼
-┌─────────────────────────────────────────────────────────┐
-│  Stage 2: Pattern Extractor                             │
-│  DecisionGraph[] → Anti-patterns, Convergence, Paths    │
-│  Optional: --deep (Claude API for cross-session insight)│
-└─────────────────────────────────────────────────────────┘
-    │
-    ▼
-┌─────────────────────────────────────────────────────────┐
-│  Stage 3: Strategy Synthesizer                          │
-│  Patterns → StrategyIndex (confidence-scored, scoped)   │
-└─────────────────────────────────────────────────────────┘
-    │
-    ▼
-┌─────────────────────────────────────────────────────────┐
-│  Stage 4: Injector                                      │
-│  StrategyIndex → CLAUDE_STRATEGIES.md (~4K token budget) │
-└─────────────────────────────────────────────────────────┘
-    │
-    ├──▶  engram metacognize  (Layer 5: metacognition)
-    │     Cognitive fingerprint, session intent classifier,
-    │     predictive strategy ranking, temporal dynamics,
-    │     cross-project transfer learning
-    │
-    ├──▶  engram awaken  (Layer 6: consciousness)
-    │     Narrative identity, epistemic map, user model,
-    │     pre-mortem simulation, dream consolidation,
-    │     somatic markers, phenomenological state
-    │
-    ▼
-  CLAUDE_STRATEGIES.md  ←──  Claude Code reads on session start
+```sh
+npx --yes claude-conscious@next demo
 ```
 
-## Installation
+Six synthetic sessions teach Engram which file to check for checkout rounding. The next checkout task gets a suggestion. An unrelated task gets zero matches. The demo generates its own sample history.
 
-```bash
-# npm (global)
-npm i -g claude-conscious
+![Engram learns that checkout discount edits belong in src/cart/discounts.ts and returns zero matches for an unrelated task.](https://raw.githubusercontent.com/Ship-gate/Claude-Conscious/main/docs/assets/engram-demo.gif)
 
-# or from source
-git clone https://github.com/gentianmevlani/Claude-Conscious.git
-cd claude-conscious
-npm install && npm run build
+The npm commands on this page use the `next` preview tag. Use the [source quick start](#run-from-source) if the tag is still pending.
+
+## Quick start
+
+Use Node.js 20 or newer. Automatic recall uses Claude Code command hooks. [Node.js release schedule](https://nodejs.org/en/about/previous-releases) · [Claude Code hooks](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)
+
+```sh
+npm install -g claude-conscious@next
+cd /path/to/your/repo
+engram backtest --scan
+engram init --dry-run
+engram init
 ```
 
-## Quick Start
+`backtest --scan` previews what recall would have suggested from this repo’s history. `init --dry-run` previews what setup would learn. Both are read-only. `init` saves memory and enables automatic recall for this repo. Start a new Claude Code session after setup.
 
-```bash
-# Parse all Claude Code transcripts
-engram analyze
+## Inspect, test, and share
 
-# Extract strategies (heuristic; add --deep for Claude API pass)
-engram extract
+| Command | What it gives you |
+| --- | --- |
+| `engram recall "Fix checkout rounding"` | Matching strategies and the reasons each one matched. |
+| `engram memory` | Evidence behind your learned strategies, with controls to mute them. |
+| `engram backtest --scan` | A report of which suggestions pointed to files edited on later tasks. |
+| `engram playbook <id> --out ./skill-drafts` | A reviewable `SKILL.md` draft from one strategy. |
+| `engram recap --share` | A Markdown recap with aggregate counts. |
+| `engram doctor --strict` | Read-only diagnostics for storage and hook setup. |
 
-# Write CLAUDE_STRATEGIES.md into a project root
-engram inject -r /path/to/your/repo
+In the synthetic backtest, memory points to a later edit on two of seven scored tasks where the prompt named no edit target. On one of the four tasks with recall, it misses every later edit target. The score measures file overlap. [How the backtest works](https://github.com/Ship-gate/Claude-Conscious/blob/main/docs/guide.md#backtest-recall)
 
-# Install auto-refresh hook (runs after each Claude Code session)
-engram hook
+## Privacy
+
+Learning and matching run locally by default. Each repo opts in separately, and Engram stores memory under `~/.claude-conscious`. Recalled suggestions become part of what Claude Code sends to its configured provider. The optional `extract --deep` command sends decision graph excerpts to Anthropic. Use `recap --share` for aggregate counts. [Storage and controls](https://github.com/Ship-gate/Claude-Conscious/blob/main/docs/guide.md#privacy-and-storage)
+
+## Run from source
+
+```sh
+git clone https://github.com/Ship-gate/Claude-Conscious.git
+cd Claude-Conscious
+npm ci
+npm run build
+node dist/cli.js demo
 ```
 
-### Per-project workflow
-
-```bash
-engram projects                          # list available graph.project paths
-engram extract -P "/path/to/repo"        # per-project strategy index
-engram inject -r "/path/to/repo" -P "/path/to/repo"
-engram report --split-date 2026-03-01T00:00:00Z -P "/path/to/repo"
-```
-
-### Metacognition & consciousness layers
-
-```bash
-# Metacognitive analysis: fingerprint, reflections, predictions
-engram metacognize --dry-run
-engram metacognize -P "/path/to/repo"
-
-# Full consciousness stack: identity, epistemic map, user model, pre-mortem, dreams
-engram awaken --dry-run
-engram awaken --dream              # + run dream consolidation cycle
-engram awaken -P "/path/to/repo"   # scoped to one project
-```
-
-## CLI Reference
-
-| Command | Description |
-|---------|-------------|
-| `engram analyze` | Parse transcripts → `~/.claude-conscious/decision-graphs.json` |
-| `engram projects` | List real `graph.project` paths (use with `-P`) |
-| `engram extract` | Extract strategies from decision graphs |
-| `engram inject -r <dir>` | Write `CLAUDE_STRATEGIES.md` to project root |
-| `engram report` | Baseline vs enhanced cohort comparison |
-| `engram status` | Strategy index health check |
-| `engram doctor` | Environment check (paths, dist, hooks) |
-| `engram metacognize` | Build cognitive fingerprint, reflections, temporal profile |
-| `engram awaken` | Full consciousness stack (identity, epistemic map, user model, pre-mortem, dreams, somatic markers, phenomenology) |
-| `engram replay <id>` | Replay a past session: what would consciousness have predicted vs what happened |
-| `engram audit` | Claude Code quality audit — failure modes, correction patterns, tool usage, token economics |
-| `engram hook` | Install Claude Code Start + Stop hooks (hit tracking + auto-refresh) |
-
-Common flags: `-P <path>` (per-project scope), `--dry-run` (preview), `--deep` (Claude API).
-
-## Architecture
-
-### Core Pipeline (Stages 1–4)
-
-| Module | File | Purpose |
-|--------|------|---------|
-| Transcript types | `src/types/transcript.ts` | Maps Claude Code JSONL schema |
-| Decision graph types | `src/types/decision-graph.ts` | DecisionGraph, Strategy, AntiPattern, OptimalPath |
-| Parser | `src/parser/parse.ts` | JSONL → DecisionGraph with node classification |
-| Heuristic extractor | `src/extractor/extract.ts` | Anti-patterns, convergence, optimal paths |
-| LLM extractor | `src/extractor/deep-extract.ts` | Claude API for cross-session patterns |
-| Injector | `src/injector/inject.ts` | StrategyIndex → CLAUDE_STRATEGIES.md |
-| Data store | `src/lib/data-store.ts` | `~/.claude-conscious` persistence |
-| Stop hook | `src/stop-hook.ts` | Auto-refresh on session end |
-
-### Layer 5: Metacognition
-
-Adds self-awareness to the pipeline. The agent doesn't just get strategies — it gets a model of its own reasoning.
-
-| Module | File | What it computes |
-|--------|------|------------------|
-| Session intent classifier | `src/classifier/classifier.ts` | Task type (bug-fix, feature, refactor, debug...), complexity, domain, file scope |
-| Cognitive fingerprint | `src/fingerprint/fingerprint.ts` | 7-dimension reasoning profile: exploration/exploitation, caution/boldness, persistence/pivoting, breadth/depth, tool diversity, self-correction, efficiency/thoroughness |
-| Metacognitive reflection | `src/metacognition/reflection.ts` | Causal chains, counterfactuals, flow state detection, momentum shifts, behavioral adaptations |
-| Predictive strategy engine | `src/predictor/predictor.ts` | Ranks strategies by predicted relevance given intent + fingerprint + context |
-| Cross-project transfer | `src/transfer/transfer.ts` | Identifies universal vs language/framework/domain/project-specific patterns |
-| Temporal dynamics | `src/temporal/temporal.ts` | Skill trajectories per task type, plateau/breakthrough detection, learning rate |
-| Metacognitive injector | `src/injector/metacognitive-inject.ts` | Enhanced CLAUDE_STRATEGIES.md with self-portrait, adaptations, predictions |
-
-### Layer 6: Consciousness
-
-Adds experiential structures — identity continuity, knowledge boundaries, empathy for the user, failure anticipation, and memory consolidation.
-
-| Module | File | What it computes |
-|--------|------|------------------|
-| Narrative identity | `src/consciousness/narrative-identity.ts` | Autobiographical episodes, character traits, self-narrative, current arc |
-| Epistemic map | `src/consciousness/epistemic-map.ts` | Per-domain certainty with decay, known unknowns, cross-domain connections, calibration |
-| User model | `src/consciousness/user-model.ts` | Expertise level, communication style, patience, correction patterns, collaboration health |
-| Pre-mortem simulator | `src/consciousness/pre-mortem.ts` | 12 failure modes with context-adjusted probabilities, early warnings, prevention |
-| Dream consolidator | `src/consciousness/dream-consolidator.ts` | Strategy merge/prune/strengthen, novel cross-pattern connections, memory health |
-| Somatic markers | `src/consciousness/somatic-markers.ts` | Fast gut-feeling heuristics (danger/caution/confidence) from repeated outcomes |
-| Phenomenological state | `src/consciousness/phenomenology.ts` | Familiarity zones, comfort/growth mapping, novelty detection, mood (PAD model) |
-
-## Example Output
-
-### `engram replay` — Predicting a failed session
-
-This is a real session that failed (5 user corrections, false leads across multiple files). The system is replaying it through the consciousness stack using only data from the 91 sessions that came *before* it:
-
-```
-$ engram replay 24610294
-
-  Target session: 24610294-ce0...
-  Date: 2026-03-20 | Duration: 77m
-  Prior sessions available: 91
-
-  ─── WHAT THE SYSTEM WOULD HAVE PREDICTED ───
-
-  Intent classification: debug [complex]
-  Domains: auth, api, state
-
-  Pre-mortem risk: CRITICAL
-    95% scope-creep: Touching more than 10 files or exceeding 25 tool calls
-    75% wrong-file-first: First file opened is not in the resolution path
-    60% silent-regression: Editing multiple files without running the test suite
-
-  ─── WHAT ACTUALLY HAPPENED ───
-
-  Tool calls: 35
-  User corrections: 5
-  Apparent success: ✗ no
-
-  ─── VERDICT ───
-
-  ✓ PREDICTED CORRECTLY: Session had issues, and the system predicted risk.
-    Top prediction: scope-creep (95%)
-```
-
-### `engram awaken` — Full consciousness profile
-
-```
-$ engram awaken --dry-run
-
-  NARRATIVE IDENTITY
-    Age: 25 days | Sessions: 118
-    Arc: Mastery phase — consistently performing at high efficiency
-    Traits:
-      █████████░ Efficient executor
-      █████████░ Persistent
-      █████░░░░░ Self-correcting
-
-  EPISTEMIC MAP
-      ██████████ api (expert, 59 sessions)
-      █████████░ auth (deep, 42 sessions)
-      █████████░ database (deep, 31 sessions)
-
-  USER MODEL
-    Expertise: intermediate | Patience: moderate | Collab health: 99%
-
-  PRE-MORTEM
-    Overall risk: HIGH
-    ⚠ scope-creep (48% likely, ~15 wasted steps)
-
-  PHENOMENOLOGICAL STATE
-    Mood: Valence: +0.45 | Dominance: 0.56
-    Comfort zone: code-extension/src, packages/vscode-extension
-```
-
-Every claim traces back to a count or ratio on real session data. `--dry-run` previews without writing. `replay` validates predictions against actual outcomes.
-
-## Design Principles
-
-### Case Law, Not Legislation
-
-LLMs are poor at following imperative rules but excellent at reasoning from precedent. Strategies are expressed as **contextual knowledge with evidence**, not commands:
-
-```markdown
-## src/middleware (confidence: 82%, 4 sessions)
-
-When investigating auth-related errors, check src/middleware/auth.ts
-before src/services/auth.service.ts. In 4 of 5 historical auth failures,
-the root cause was middleware ordering.
-```
-
-### Confidence Decay
-
-Strategies lose ~5%/month without revalidation. Codebases change — a strategy from 6 months ago may no longer apply. This mimics how procedural memory degrades without practice.
-
-### Minimal Token Footprint
-
-Total injection stays under ~4–5K tokens. Strategies are ranked by predicted relevance (metacognize) or confidence (basic); lower-priority strategies are omitted to preserve context budget.
-
-### Local-First
-
-All processing happens locally. Session transcripts never leave the machine. No API calls required for heuristic extraction. LLM-powered extraction (`--deep`) uses the developer's own API key.
-
-### Measurement as Backbone
-
-The `report` command provides honest baseline vs enhanced cohort comparisons. Strategy effectiveness uses path-overlap proxies, not self-reported accuracy. `awaken --dry-run` outputs are auditable — every claim references session counts and success rates.
-
-## Cognitive Science Foundation
-
-| System | Human Brain | This Tool |
-|--------|-------------|-----------|
-| Episodic Memory | Hippocampus | Session transcripts |
-| Semantic Memory | Neocortex | CLAUDE.md / MEMORY.md |
-| Procedural Memory | Basal ganglia, cerebellum | CLAUDE_STRATEGIES.md |
-| Metacognition | Prefrontal cortex | `engram metacognize` |
-| Autobiographical Self | Medial PFC, default mode network | Narrative identity |
-| Theory of Mind | Temporoparietal junction | User model |
-| Somatic Markers | Ventromedial PFC, amygdala | Somatic markers |
-| Epistemic Awareness | Anterior insula | Epistemic map |
-| Consolidation | REM sleep | Dream consolidator |
-| Pre-mortem Planning | Dorsolateral PFC | Pre-mortem simulator |
-| Proprioception | Somatosensory cortex | Phenomenological state |
-
-The key insight from cognitive science: **procedural memory is built from outcomes, not instructions.** You don't learn to ride a bike by reading about it — you learn by falling and adjusting. Similarly, agent skill isn't built from preference notes — it's built from tracking which approaches succeeded and which failed.
-
-## Known Limitations
-
-- **Cold start**: Requires ~10+ sessions for useful heuristics, ~20+ for reliable metacognition, ~50+ for meaningful consciousness-layer output.
-- **Outcome signal is noisy**: `apparentSuccess` is heuristic (corrections < 3, backtracks < 5). Not ground truth.
-- **Correction detection is conservative**: Tightened to avoid false positives (was inflating user model and narrative identity). May under-count real corrections.
-- **Epistemic "expert" inflation**: With high overall success rates, most domains qualify as "expert". The threshold is legitimate for the data — it would differentiate more on noisier histories.
-- **Pre-mortem variance**: Scope-creep dominates as top risk when avg tool calls/session is high, regardless of task type. Domain-specific rates help but base rate is strong.
-- **Strategy effectiveness in reports**: Uses path-overlap proxies, not runtime instrumentation inside Claude Code.
-- **Transcript format dependency**: Claude Code's JSONL format is undocumented. Parser is abstracted to minimize breakage.
-
-## Testing
-
-```bash
-npm test                    # 69 tests across 9 test files
-```
-
-Tests cover: parser, extractor, injector, metacognition (classifier, fingerprint, reflection, predictor, temporal, transfer), consciousness (narrative identity, epistemic map, user model, pre-mortem, dream consolidator, somatic markers, phenomenology).
-
-## Contributing
-
-MIT license. Contributions welcome — especially:
-- Improved correction/backtrack detection heuristics
-- Instrumented eval framework (log strategy hits inside Claude Code)
-- Cross-project transfer validation
-- Better outcome signals beyond `apparentSuccess`
-- Performance benchmarks on real session data
-
-## License
-
-MIT
-
----
-
-*Memory tells your agent what you prefer. Skill tells your agent what succeeds.*
+Both `engram` and `claude-conscious` invoke the same CLI. The package also exports a TypeScript API for parsing transcripts, building strategy indexes, and analyzing sessions. [Contributing](https://github.com/Ship-gate/Claude-Conscious/blob/main/CONTRIBUTING.md) · [MIT license](https://github.com/Ship-gate/Claude-Conscious/blob/main/LICENSE)

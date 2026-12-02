@@ -4,7 +4,7 @@
 
 import { existsSync, readFileSync } from 'fs';
 import { homedir } from 'os';
-import { join, resolve } from 'path';
+import { dirname, join, resolve } from 'path';
 import { parse as parseYaml } from 'yaml';
 
 export interface ProcmemConfig {
@@ -40,31 +40,33 @@ function readYamlFile(path: string): Record<string, unknown> | null {
   }
 }
 
-/**
- * Load config from ./config.yaml, then ~/.engram/config.yaml.
- * Also checks legacy ~/.procedural-memory/config.yaml for migration.
- */
-export function loadProcmemConfig(cwd: string = process.cwd()): ProcmemConfig {
+/** Pass null to load user configuration for hooks without reading project files. */
+export function loadProcmemConfig(cwd: string | null = process.cwd()): ProcmemConfig {
   const merged: ProcmemConfig = { ...DEFAULTS };
+  if (process.env.CLAUDE_CONFIG_DIR) {
+    merged.claudeDir = resolve(expandHome(process.env.CLAUDE_CONFIG_DIR));
+  }
+  const userConfig = join(homedir(), '.claude-conscious', 'config.yaml');
   const paths = [
-    join(cwd, 'config.yaml'),
-    join(cwd, 'claude-conscious.config.yaml'),
-    join(homedir(), '.claude-conscious', 'config.yaml'),
-    // Legacy fallback
-    join(homedir(), '.procedural-memory', 'config.yaml'),
+    existsSync(userConfig) ? userConfig : join(homedir(), '.procedural-memory', 'config.yaml'),
+    ...(cwd ? [join(cwd, 'config.yaml'), join(cwd, 'claude-conscious.config.yaml')] : []),
   ];
+  let explicitDataDir = false;
   for (const p of paths) {
     const doc = readYamlFile(p);
     if (!doc) continue;
-    if (typeof doc.claudeDir === 'string') merged.claudeDir = expandHome(resolve(doc.claudeDir));
-    if (typeof doc.dataDir === 'string') merged.dataDir = expandHome(resolve(doc.dataDir));
+    if (typeof doc.claudeDir === 'string') merged.claudeDir = resolve(dirname(p), expandHome(doc.claudeDir));
+    if (typeof doc.dataDir === 'string') {
+      merged.dataDir = resolve(dirname(p), expandHome(doc.dataDir));
+      explicitDataDir = true;
+    }
     if (typeof doc.reportBaselineSessions === 'number') merged.reportBaselineSessions = doc.reportBaselineSessions;
     if (typeof doc.reportSplitDate === 'string') merged.reportSplitDate = doc.reportSplitDate;
     if (typeof doc.deepModel === 'string') merged.deepModel = doc.deepModel;
   }
 
   // If the new data dir doesn't exist but legacy does, use legacy
-  if (!existsSync(merged.dataDir)) {
+  if (!explicitDataDir && !existsSync(merged.dataDir)) {
     const legacyDirs = [
       join(homedir(), '.engram'),
       join(homedir(), '.procedural-memory'),

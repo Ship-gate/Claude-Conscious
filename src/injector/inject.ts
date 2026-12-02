@@ -4,7 +4,7 @@
  * Generates CLAUDE_STRATEGIES.md from a StrategyIndex.
  *
  * This file is placed alongside CLAUDE.md in the project root.
- * Claude Code reads it as part of its instruction loading.
+ * CLAUDE.md can import it with @CLAUDE_STRATEGIES.md.
  *
  * Design principles:
  * - Output fits Claude Code's existing memory file conventions

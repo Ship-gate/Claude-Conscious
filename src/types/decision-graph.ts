@@ -39,6 +39,8 @@ export interface DecisionNode {
   };
   /** Files read or written at this step */
   filesTouched: string[];
+  /** Files explicitly edited at this step, when available */
+  filesEdited?: string[];
   /** Source transcript record UUIDs that map to this node */
   sourceUuids: string[];
 }
@@ -127,6 +129,8 @@ export interface Strategy {
   };
   /** What the agent should know/do when this fires */
   content: string;
+  /** Repo-relative files the strategy suggests inspecting, distinct from trigger files. */
+  suggestedFiles?: string[];
   /** How transferable is this strategy? */
   scope: StrategyScope;
   /** Confidence score 0-1, decays over time */
@@ -140,7 +144,7 @@ export interface Strategy {
   }>;
   /** When this strategy was first identified */
   createdAt: string;
-  /** When confidence was last updated */
+  /** Date of the latest supporting observation for heuristic strategies */
   lastValidated: string;
   /** Rate of confidence decay per day */
   decayRatePerDay: number;

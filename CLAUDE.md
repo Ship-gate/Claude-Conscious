@@ -1,7 +1,7 @@
 # CLAUDE.md — Claude Conscious
 
 ## Project Overview
-Procedural memory system for LLM coding agents. Parses Claude Code JSONL transcripts, extracts decision patterns (anti-patterns, convergence patterns, optimal paths), and generates `CLAUDE_STRATEGIES.md` that Claude Code reads on session start. Two higher-order layers build richer session briefings:
+Local procedural memory for Claude Code. Engram parses JSONL transcripts into decision graphs and learns recurring strategies. Opted-in repositories get task-matched suggestions through the `UserPromptSubmit` hook and refresh memory through `Stop`. `inject` and `init --write` can export a `CLAUDE_STRATEGIES.md` briefing. Two optional analysis layers build richer briefings.
 - **metacognize**: Cognitive fingerprint, session intent classifier, predictive strategy ranking, temporal dynamics, cross-project transfer
 - **awaken**: Narrative identity, epistemic map, user model, pre-mortem simulation, dream consolidation, somatic markers, phenomenological state
 
@@ -40,15 +40,21 @@ Procedural memory system for LLM coding agents. Parses Claude Code JSONL transcr
 - `src/lib/metacognitive-store.ts` — `~/.claude-conscious/metacognitive-store.json`
 - `src/lib/consciousness-store.ts` — `~/.claude-conscious/consciousness-store.json`
 - `src/lib/config.ts` — Optional `config.yaml` / `~/.claude-conscious/config.yaml`
-- `src/stop-hook.ts` — Claude Code Stop hook entry (`hook-run`); refreshes graphs + strategies + metacognition on session end
+- `src/hooks/prompt-hook.ts` — Claude Code UserPromptSubmit hook; recalls matching strategies for enrolled projects
+- `src/stop-hook.ts` — Claude Code Stop hook; refreshes graphs and strategies after a response
+- `src/lib/project-memory.ts` — enrolled projects, muted strategies, and local recall receipts
 
 ### CLI
-- `src/cli.ts` — `analyze`, `projects`, `extract`, `inject`, `report`, `status`, `doctor`, `hook`, `hook-run`, `metacognize`, `awaken`, `replay`
+- `src/commands/` — `demo`, `recall`, `memory`, `recap`, `backtest`, and `playbook`
+- `src/lib/backtest.ts` — chronological recall evaluation with a prompt-only file baseline
+- `src/cli.ts` — setup, transcript import, diagnostics, and advanced analysis
 
 ## Commands
 ```bash
-npm test                                    # 69 tests, 9 files
+npm test
 npm run build
+npm run dev -- demo
+npm run dev -- init --dry-run
 
 npm run dev -- analyze                      # parse all transcripts
 npm run dev -- projects                     # list graph.project paths
@@ -63,13 +69,13 @@ npm run dev -- metacognize --dry-run        # fingerprint + reflections + predic
 npm run dev -- awaken --dry-run             # full consciousness stack
 npm run dev -- awaken --dream --dry-run     # + dream consolidation cycle
 npm run dev -- replay <session-id>          # consciousness hindsight on a past session
-npm run dev -- hook                         # install Stop hook (build first)
+npm run dev -- hook                         # install prompt and Stop hooks (build first)
 ```
 
 ## Key design decisions
 - Strategies as contextual "case law," not imperative rules
 - Confidence decay ~5%/month without revalidation
-- Token budget ~4–5K for injected markdown
+- Prompt recall supplies at most three strategies and 2,400 characters
 - Local-first (optional API only for `--deep`)
 - `-r` / `--project-root` is always a **directory**; the tool creates `.md` files inside it
 - Noise task types (`unknown`, `multi-task`, `exploration`, `docs`) are filtered from fingerprint strengths, narrative traits, and temporal trajectories
@@ -83,4 +89,4 @@ npm run dev -- hook                         # install Stop hook (build first)
 
 ## Testing
 Vitest; fixtures in `tests/fixtures/`. Run `npm test`.
-Tests cover: parser (8), config (1), cohorts (3), merge (1), effectiveness (2), project-list (1), claude-project (3), metacognition (25), consciousness (25).
+Tests cover parsing, strategy evidence, recall, hook enrollment, concurrent updates, metacognition, and consciousness.

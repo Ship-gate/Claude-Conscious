@@ -3,9 +3,11 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join, resolve } from 'path';
 import type { DecisionGraph, StrategyIndex } from '../types/decision-graph';
+import { normalizeProjectPath } from './claude-project';
+import { writeJsonAtomic } from './files';
 
 export function projectStorageKey(projectPath: string): string {
   const normalized = projectPath.trim();
@@ -21,42 +23,49 @@ export function legacyIndexPath(dataDir: string): string {
 }
 
 export function projectIndexPath(dataDir: string, projectPath: string): string {
-  return join(dataDir, 'indices', `${projectStorageKey(projectPath)}.json`);
+  return join(dataDir, 'indices', `${projectStorageKey(normalizeProjectPath(projectPath))}.json`);
+}
+
+export function projectStateDir(dataDir: string, projectPath?: string): string {
+  return projectPath ? join(dataDir, 'projects', projectStorageKey(normalizeProjectPath(projectPath))) : dataDir;
 }
 
 export function loadGraphs(dataDir: string): DecisionGraph[] {
   const p = graphsPath(dataDir);
-  if (!existsSync(p)) return [];
   try {
-    return JSON.parse(readFileSync(p, 'utf-8')) as DecisionGraph[];
-  } catch {
-    return [];
+    const graphs: unknown = JSON.parse(readFileSync(p, 'utf-8'));
+    if (!Array.isArray(graphs)) throw new Error('expected an array of decision graphs');
+    return graphs as DecisionGraph[];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new Error(`Could not read ${p}: ${(error as Error).message}`);
   }
 }
 
 export function saveGraphs(dataDir: string, graphs: DecisionGraph[]): void {
-  if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true });
-  writeFileSync(graphsPath(dataDir), JSON.stringify(graphs, null, 2));
+  writeJsonAtomic(graphsPath(dataDir), graphs);
 }
 
-export function upsertGraph(graphs: DecisionGraph[], next: DecisionGraph): DecisionGraph[] {
-  const idx = graphs.findIndex((g) => g.sessionId === next.sessionId);
-  if (idx >= 0) {
-    const copy = [...graphs];
-    copy[idx] = next;
-    return copy;
+export function mergeGraphs(graphs: DecisionGraph[], incoming: DecisionGraph[]): DecisionGraph[] {
+  const bySession = new Map(graphs.map(graph => [graph.sessionId, graph]));
+  for (const graph of incoming) {
+    const previous = bySession.get(graph.sessionId);
+    if (!previous || previous.endTime < graph.endTime ||
+        (previous.endTime === graph.endTime && previous.nodes.length <= graph.nodes.length)) {
+      bySession.set(graph.sessionId, graph);
+    }
   }
-  return [...graphs, next];
+  return [...bySession.values()];
 }
 
 export function loadStrategyIndex(dataDir: string, projectPath?: string): StrategyIndex | null {
   if (projectPath) {
-    const pp = projectIndexPath(dataDir, projectPath);
-    if (existsSync(pp)) {
+    for (const path of new Set([normalizeProjectPath(projectPath), resolve(projectPath)])) {
       try {
-        return JSON.parse(readFileSync(pp, 'utf-8')) as StrategyIndex;
+        const file = join(dataDir, 'indices', `${projectStorageKey(path)}.json`);
+        return JSON.parse(readFileSync(file, 'utf-8')) as StrategyIndex;
       } catch {
-        return null;
+        continue;
       }
     }
     return null;
@@ -71,25 +80,16 @@ export function loadStrategyIndex(dataDir: string, projectPath?: string): Strate
 }
 
 export function saveStrategyIndex(dataDir: string, index: StrategyIndex, projectPath?: string): void {
-  if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true });
-  if (projectPath) {
-    const dir = join(dataDir, 'indices');
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    writeFileSync(projectIndexPath(dataDir, projectPath), JSON.stringify(index, null, 2));
-    return;
-  }
-  writeFileSync(legacyIndexPath(dataDir), JSON.stringify(index, null, 2));
+  const path = projectPath ? projectIndexPath(dataDir, projectPath) : legacyIndexPath(dataDir);
+  writeJsonAtomic(path, index);
 }
 
 /** Normalize for comparing graph.project to CLI --project */
 export function pathsLikelySame(a: string, b: string): boolean {
-  try {
-    return resolve(a) === resolve(b);
-  } catch {
-    return a === b;
-  }
+  return normalizeProjectPath(a) === normalizeProjectPath(b);
 }
 
 export function filterGraphsByProject(graphs: DecisionGraph[], projectPath: string): DecisionGraph[] {
-  return graphs.filter((g) => pathsLikelySame(g.project, projectPath));
+  const project = normalizeProjectPath(projectPath);
+  return graphs.filter(graph => graph.project === project || normalizeProjectPath(graph.project) === project);
 }

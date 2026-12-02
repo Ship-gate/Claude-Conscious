@@ -14,7 +14,8 @@
  */
 
 import { readFileSync, readdirSync, statSync } from 'fs';
-import { join, basename } from 'path';
+import { join, basename, isAbsolute } from 'path';
+import { normalizeProjectPath } from '../lib/claude-project';
 import {
   type TranscriptRecord,
   type UserRecord,
@@ -41,21 +42,14 @@ import {
  * Skips agent-*.jsonl (subagent files) and subagents/ subdirectories.
  */
 export function discoverSessions(projectDir: string): string[] {
-  const files = readdirSync(projectDir);
-  return files
-    .filter(f =>
-      f.endsWith('.jsonl') &&
-      !f.startsWith('agent-') &&
-      // UUID format: 8-4-4-4-12 hex chars
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/.test(f)
-    )
-    .map(f => join(projectDir, f))
-    .sort((a, b) => {
-      // Sort by modification time, newest first
-      const aStat = statSync(a);
-      const bStat = statSync(b);
-      return bStat.mtimeMs - aStat.mtimeMs;
-    });
+  const sessions: Array<{ path: string; mtime: number }> = [];
+  for (const file of readdirSync(projectDir)) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/.test(file)) continue;
+    const path = join(projectDir, file);
+    const info = statSync(path, { throwIfNoEntry: false });
+    if (info?.isFile()) sessions.push({ path, mtime: info.mtimeMs });
+  }
+  return sessions.sort((a, b) => b.mtime - a.mtime).map(session => session.path);
 }
 
 /**
@@ -70,7 +64,7 @@ export function discoverProjects(claudeDir: string): Array<{ path: string; name:
       // Decode the path encoding: -Users-sam-Projects-myapp → /Users/sam/Projects/myapp
       name: d.replace(/^-/, '/').replace(/-/g, '/'),
     }))
-    .filter(d => statSync(d.path).isDirectory());
+    .filter(d => statSync(d.path, { throwIfNoEntry: false })?.isDirectory());
 }
 
 // ─── JSONL Parsing ───────────────────────────────────────────────────────────
@@ -90,6 +84,7 @@ export function parseJSONL(filePath: string): TranscriptRecord[] {
       const record = JSON.parse(line) as TranscriptRecord;
 
       // Skip sidechain (subagent) messages — they have their own transcripts
+      if (!record || typeof record !== 'object') continue;
       if ('isSidechain' in record && record.isSidechain) continue;
 
       // Skip API error messages
@@ -272,8 +267,6 @@ export function buildDecisionGraph(
 
   let sessionId = '';
   let gitBranch = '';
-  let cwd = '';
-  let version = '';
   let summary: string | undefined;
   let startTime = '';
   let endTime = '';
@@ -294,6 +287,8 @@ export function buildDecisionGraph(
   let previousNodeId: string | null = null;
   let previousNodeType: NodeType | undefined;
   let nodeIndex = 0;
+  let lastAssistant = records.length - 1;
+  while (lastAssistant >= 0 && records[lastAssistant].type !== 'assistant') lastAssistant--;
 
   for (let i = 0; i < records.length; i++) {
     const record = records[i];
@@ -311,8 +306,6 @@ export function buildDecisionGraph(
     if ('sessionId' in record && record.sessionId && !sessionId) {
       sessionId = record.sessionId;
       gitBranch = record.gitBranch || '';
-      cwd = record.cwd || '';
-      version = record.version || '';
     }
 
     if ('timestamp' in record && record.timestamp) {
@@ -322,7 +315,7 @@ export function buildDecisionGraph(
 
     const nodeId = `node_${nodeIndex++}`;
 
-    if (record.type === 'user' && 'message' in record) {
+    if (record.type === 'user' && record.message && !record.isMeta) {
       const userRecord = record as UserRecord;
       const text = getUserText(userRecord.message.content);
 
@@ -357,22 +350,19 @@ export function buildDecisionGraph(
       previousNodeType = classification;
     }
 
-    if (record.type === 'assistant' && 'message' in record) {
+    if (record.type === 'assistant' && Array.isArray(record.message?.content)) {
       const assistantRecord = record as AssistantRecord;
       const content = assistantRecord.message.content;
       const text = getAssistantText(content);
       const toolUses = getToolUses(content);
 
-      const isLastAssistant = !records
-        .slice(i + 1)
-        .some(r => r.type === 'assistant');
-
-      const classification = classifyAssistantMessage(text, toolUses, isLastAssistant);
+      const classification = classifyAssistantMessage(text, toolUses, i === lastAssistant);
 
       if (classification === 'backtrack') backtrackCount++;
 
       // Track tool usage
       const filesTouched: string[] = [];
+      const filesEdited: string[] = [];
       for (const tu of toolUses) {
         totalToolCalls++;
         toolsUsed.add(tu.name);
@@ -380,8 +370,8 @@ export function buildDecisionGraph(
         filesTouched.push(...files);
         files.forEach(f => allFilesTouched.add(f));
 
-        // Track ALL write operations — we'll use the latest ones as resolution
         if (['Write', 'Edit', 'MultiEdit'].includes(tu.name)) {
+          filesEdited.push(...files);
           files.forEach(f => resolutionFiles.add(f));
         }
       }
@@ -407,6 +397,7 @@ export function buildDecisionGraph(
           succeeded: true,   // Updated if error in tool_result
         } : undefined,
         filesTouched,
+        ...(filesEdited.length ? { filesEdited } : {}),
         sourceUuids: [record.uuid],
       };
 
@@ -482,6 +473,15 @@ export function parseSession(filePath: string, projectName?: string): DecisionGr
   const project = projectName || basename(filePath, '.jsonl');
   const records = parseJSONL(filePath);
   return buildDecisionGraph(records, project);
+}
+
+/** Claude's encoded directory names lose punctuation. Prefer the transcript's real cwd. */
+export function parseHistorySession(filePath: string, fallbackProject: string): DecisionGraph {
+  const records = parseJSONL(filePath);
+  const origin = records.find((record): record is UserRecord | AssistantRecord =>
+    (record.type === 'user' || record.type === 'assistant') &&
+    typeof record.cwd === 'string' && isAbsolute(record.cwd));
+  return buildDecisionGraph(records, origin ? normalizeProjectPath(origin.cwd) : fallbackProject);
 }
 
 /**
